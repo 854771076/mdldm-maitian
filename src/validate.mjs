@@ -1,6 +1,7 @@
 // 校验一期的 publish.json：文件齐全、各平台字段和字数、成片是 faststart。
 // 字段规则来自麦田发布助手的 lib/bundle.js，跟着插件一起更新。
 import fs from 'node:fs'; import path from 'node:path'; import { pathToFileURL } from 'node:url';
+import { accountBound, assistantProject, basePlatform, taskName, uidValid } from './publish-accounts.mjs';
 import { pluginDir } from './plugin.mjs';
 
 export async function validateProject(dir) {
@@ -9,7 +10,17 @@ export async function validateProject(dir) {
   const files = new Set();
   const walk = (d) => fs.readdirSync(d).forEach(n => { const p = path.join(d, n); fs.statSync(p).isDirectory() ? walk(p) : files.add(path.relative(dir, p).split(path.sep).join('/')); });
   walk(dir);
-  const { errors, warnings } = validate(b, files);
+  const accountIds = Object.keys(b.platforms || {}).filter(id => accountBound(id, b.platforms[id]));
+  const other = Object.fromEntries(Object.entries(b.platforms || {}).filter(([id]) => !accountIds.includes(id)));
+  const { errors, warnings } = Object.keys(other).length || !accountIds.length
+    ? validate({ ...b, platforms: other }, files) : { errors: [], warnings: [] };
+  for (const id of accountIds) {
+    const entry = b.platforms[id], label = taskName(id, entry, 'B站');
+    if (!entry.skip && !uidValid(entry.accountUid)) errors.push(`${label}：未绑定有效的账号 UID`);
+    const result = validate(assistantProject(b, id), files);
+    errors.push(...result.errors.map(msg => `${label}：${msg}`));
+    warnings.push(...result.warnings.map(msg => `${label}：${msg}`));
+  }
   // moov 必须在文件头，否则小红书报「无视频流信息」、抖音不出表单
   if (b.video && files.has(b.video)) {
     try {
@@ -22,8 +33,8 @@ export async function validateProject(dir) {
   }
   const lines = [`工程：${b.name}（${b.id}）`];
   for (const [id, p] of Object.entries(b.platforms || {})) {
-    const spec = PLATFORMS[id]; if (!spec || p.skip) continue;
-    lines.push(`  ${spec.name}：${Object.keys(spec.fields).map(k => `${k} ${len(p[k])}/${spec.fields[k][1]}`).join('，')}；封面 ${(p.covers || []).join('+') || '无'}`);
+    const spec = PLATFORMS[basePlatform(id)]; if (!spec || p.skip) continue;
+    lines.push(`  ${taskName(id, p, spec.name)}：${Object.keys(spec.fields).map(k => `${k} ${len(p[k])}/${spec.fields[k][1]}`).join('，')}；封面 ${(p.covers || []).join('+') || '无'}`);
   }
   warnings.forEach(w => lines.push(`⚠️  ${w}`));
   errors.forEach(e => lines.push(`❌ ${e}`));

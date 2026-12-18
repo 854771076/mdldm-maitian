@@ -82,8 +82,7 @@ export async function screenshot(tabId) {
   return Buffer.from(r.data, 'base64');
 }
 
-// Scope only account traffic to a second Chrome; normal publishing keeps its
-// existing driver and profile. Explicitly start Chrome even for a cold daemon.
+// Account work is scoped to the target Chrome, including when it is not yet running.
 export async function withTrafficBrowser(target, fn) {
   if (mode === 'plugin') {
     if (target.accountId && target.accountId !== 'default') throw new Error('B站多账号需要 direct 模式');

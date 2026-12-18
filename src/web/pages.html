@@ -214,48 +214,71 @@ let pubSpec = null;
 const PUB_LAB = { title: '标题', desc: '简介', body: '正文', text: '正文', caption: '文案', shortTitle: '短标题' };
 const PUB_LONG = new Set(['desc', 'body', 'text', 'caption']);
 function paintPubScope() {
-  for (const cb of document.querySelectorAll('[data-pub-on]')) {
-    const note = document.querySelector(`[data-pub-note="${cb.dataset.pubOn}"]`);
-    if (note) note.textContent = cb.checked ? '勾上了 · 会发布' : '没勾 · 跳过';
-    const box = cb.closest('details');
-    if (box) box.style.opacity = cb.checked ? '1' : '.55';
-  }
+  const picks = [...document.querySelectorAll('[data-pub-on]')].filter(cb => cb.checked);
+  for (const cb of document.querySelectorAll('[data-pub-on]')) cb.closest('.pub-account').classList.toggle('picked', cb.checked);
+  const count = $('#pub-count');
+  if (count) count.textContent = picks.length ? `已选 ${picks.length} 个发布账号` : '请选择发布账号';
 }
-document.addEventListener('change', (e) => { if (e.target.matches?.('[data-pub-on]')) paintPubScope(); });
+document.addEventListener('change', e => { if (e.target.matches('[data-pub-on]')) paintPubScope(); });
 async function vPublish() {
-  if (!pubSpec) pubSpec = await api('/api/publish-spec').catch(() => ({ platforms: [], series: [] }));
+  if (!pubSpec) pubSpec = await api('/api/publish-spec');
   const { platforms, series } = pubSpec;
-  return `<div class="h1">一键发布</div><p class="lead">传成片和封面，勾要发的平台、填文案。创建后先校验工程再登记计划；「创建并发布」直接开跑，国内平台填好后还要你去点一下「发布」。</p>
-  <div class="panel" style="padding:16px 20px">
-    <label>系列<input id="pub-series" list="pub-series-list" placeholder="不填就放「未分类」"><datalist id="pub-series-list">${series.map(s => `<option value="${esc(s)}">`).join('')}</datalist></label>
-    <label>本期标题<input id="pub-title" maxlength="60" placeholder="工程名会用它"></label>
-    <label>定时发布（可选，须晚于现在 2 小时、14 天内；不填就创建后马上跑）<input id="pub-sched" type="datetime-local"></label>
-    <label>成片（必传，mp4）<input id="pub-video" type="file" accept="video/*"></label>
-    <label>封面（可多张；文件名带 3x4、4x3 自动识别比例）<input id="pub-covers" type="file" accept="image/*" multiple></label>
-  </div>
-  ${sec('发布平台范围', '勾上的才会进发布工程')}
-  ${platforms.map(p => `<details class="panel" style="margin-bottom:10px;padding:12px 16px" open>
-    <summary style="cursor:pointer"><input type="checkbox" data-pub-on="${p.id}" checked onclick="event.stopPropagation()" style="margin-right:6px"> <b>${esc(p.name)}</b> <span class="note" data-pub-note="${p.id}">勾上了 · 会发布</span></summary>
-    <div style="margin-top:10px">
-      ${p.fields.map(([k, min, max]) => PUB_LONG.has(k)
-        ? `<label>${esc(PUB_LAB[k] || k)}（最多 ${max} 字）<textarea data-pub-f="${p.id}.${k}" maxlength="${max}" rows="4"></textarea></label>`
-        : `<label>${esc(PUB_LAB[k] || k)}${min > 1 ? `（至少 ${min} 字）` : ''}<input data-pub-f="${p.id}.${k}" maxlength="${max}"></label>`).join('')}
-      ${p.tags ? `<label>标签（空格或逗号分隔）<input data-pub-f="${p.id}.tags"></label>` : ''}
-      ${p.topics ? `<label>话题（空格分隔，自动加 #）<input data-pub-f="${p.id}.topics"></label>` : ''}
-    </div></details>`).join('') || '<div class="panel empty">读不到平台清单，检查麦田发布助手</div>'}
-  <div class="btns" style="margin-top:14px"><button type="button" class="btn pri" data-pub="run">创建并发布</button><button type="button" class="btn" data-pub="plan">只登记，不开跑</button></div>
-  <pre id="pub-out" class="panel" style="display:none;margin-top:14px;padding:14px 16px;white-space:pre-wrap;font-size:13px"></pre>`;
+  const groups = [...new Set(platforms.map(p => p.platform))];
+  return `<div class="delivery"><header class="delivery-head"><h1>一键发布</h1><p>上传一次成片，为每个账号单独填写文案。B站等国内平台需在创作者后台核对后发布。</p></header>
+  <section class="panel delivery-files"><h2>1. 准备素材</h2><div class="delivery-grid">
+    <label>本期标题<input id="pub-title" maxlength="60" placeholder="用于生成工程名"></label>
+    <label>系列<input id="pub-series" list="pub-series-list" placeholder="未分类"><datalist id="pub-series-list">${series.map(s => `<option value="${esc(s)}">`).join('')}</datalist></label>
+    <label>成片（必传）<input id="pub-video" type="file" accept="video/mp4,.mp4"></label>
+    <label>封面（可多选，文件名可带比例）<input id="pub-covers" type="file" accept="image/*" multiple></label>
+    <label>平台定时时间（可选，2 小时后至 14 天内）<input id="pub-sched" type="datetime-local"></label>
+  </div></section>
+  <h2 class="delivery-step">2. 选择账号、填写文案</h2>
+  ${groups.map(id => {
+    const list = platforms.filter(p => p.platform === id);
+    return `<section class="panel delivery-platform"><h3>${logo(id)}${esc(list[0].platformName)} <span>${list.length} 个账号</span></h3>
+    ${list.map(p => `<div class="pub-account"><label class="pub-pick"><input type="checkbox" data-pub-on="${esc(p.id)}" ${p.reason ? 'disabled' : ''}>
+      <span><b>${esc(p.name)}</b>${p.uid ? `<small>UID ${esc(p.uid)}</small>` : ''}</span></label>
+      ${p.reason ? `<div class="pub-reason">${esc(p.reason)} <a href="#/system">前往系统设置</a></div>` : `<div class="pub-fields delivery-grid">
+        ${p.fields.map(([k, min, max]) => PUB_LONG.has(k)
+          ? `<label class="pub-long">${esc(PUB_LAB[k] || k)}（最多 ${max} 字）<textarea data-pub-f="${p.id}.${k}" maxlength="${max}" rows="3"></textarea></label>`
+          : `<label>${esc(PUB_LAB[k] || k)}${min > 1 ? `（至少 ${min} 字）` : ''}<input data-pub-f="${p.id}.${k}" maxlength="${max}"></label>`).join('')}
+        ${p.tags ? `<label>标签（空格或逗号分隔）<input data-pub-f="${p.id}.tags"></label>` : ''}
+        ${p.topics ? `<label>话题（空格分隔）<input data-pub-f="${p.id}.topics"></label>` : ''}
+      </div>`}</div>`).join('')}</section>`;
+  }).join('') || '<div class="panel empty">没有可用平台，请检查发布助手和系统设置。</div>'}
+  <pre id="pub-out" class="panel" role="status" hidden></pre>
+  <div class="delivery-bar"><span id="pub-count" aria-live="polite">请选择发布账号</span><div class="btns"><button type="button" class="btn" data-pub="plan">只登记计划</button><button type="button" class="btn pri" data-pub="run">开始填写</button></div></div></div>`;
 }
 async function doPublish(mode) {
   const out = $('#pub-out');
   if (!out) return;
+  const sched = $('#pub-sched').value;
   const title = $('#pub-title').value.trim(), video = $('#pub-video').files[0];
-  if (!title) { out.style.display = 'block'; out.textContent = '先填本期标题'; return toast('先填本期标题'); }
-  if (!video) { out.style.display = 'block'; out.textContent = '先选成片'; return toast('先选成片'); }
-  out.style.display = 'block';
+  if (!title) { out.hidden = false; out.textContent = '先填本期标题'; return toast('先填本期标题'); }
+  if (!video) { out.hidden = false; out.textContent = '先选成片'; return toast('先选成片'); }
+  out.hidden = false;
   const btns = document.querySelectorAll('[data-pub]');
   btns.forEach(b => b.disabled = true);
   try {
+    const platforms = {};
+    for (const p of (pubSpec?.platforms || [])) {
+      const on = document.querySelector(`[data-pub-on="${p.id}"]`)?.checked;
+      if (!on) continue;
+      const o = p.uid ? { accountUid: p.uid } : {};
+      let any = false;
+      for (const el of document.querySelectorAll(`[data-pub-f^="${p.id}."]`)) {
+        const k = el.dataset.pubF.slice(p.id.length + 1), v = el.value.trim();
+        if (!v) continue;
+        if (k === 'tags' || k === 'topics') {
+          const list = v.split(/[\s,，、#]+/).filter(Boolean);
+          if (list.length) { o[k] = list; any = true; }
+        } else { o[k] = v; any = true; }
+      }
+      if (!any) throw new Error(`请填写 ${p.platformName} / ${p.name} 的文案`);
+      platforms[p.id] = o;
+    }
+    if (!Object.keys(platforms).length) throw new Error('请至少选择一个发布账号');
+    if (sched && (Date.parse(sched) <= Date.now() + 7200e3 || Date.parse(sched) > Date.now() + 14 * 86400e3)) throw new Error('定时时间须在 2 小时后、14 天内');
     const up = async (f, what) => {
       out.textContent = `上传${what} ${f.name} …`;
       const r = await fetch('/api/publish-upload?name=' + encodeURIComponent(f.name), { method: 'POST', body: f });
@@ -266,27 +289,10 @@ async function doPublish(mode) {
     const vt = await up(video, '成片');
     const covers = [];
     for (const f of $('#pub-covers').files) covers.push(await up(f, '封面'));
-    const sched = $('#pub-sched').value;
-    const platforms = {};
-    for (const p of (pubSpec?.platforms || [])) {
-      const on = document.querySelector(`[data-pub-on="${p.id}"]`)?.checked;
-      if (!on) { platforms[p.id] = { skip: '网页上没勾选' }; continue; }
-      const o = {};
-      let any = false;
-      for (const el of document.querySelectorAll(`[data-pub-f^="${p.id}."]`)) {
-        const k = el.dataset.pubF.slice(p.id.length + 1), v = el.value.trim();
-        if (!v) continue;
-        if (k === 'tags' || k === 'topics') {
-          const list = v.split(/[\s,，、#]+/).filter(Boolean);
-          if (list.length) { o[k] = list; any = true; }
-        } else { o[k] = v; any = true; }
-      }
-      if (any) platforms[p.id] = o;
-    }
     out.textContent = mode === 'run' ? '创建工程、校验、开跑…' : '创建工程、登记计划…';
     const r = await postJson('/api/publish-create', { series: $('#pub-series').value.trim(), title, schedule: sched ? new Date(sched).toISOString() : '', run: mode === 'run', video: { token: vt.token, name: vt.name }, covers, platforms });
     out.textContent = r.text || '完成';
-    toast(mode === 'run' ? '已创建并开跑' : '已登记计划');
+    toast(mode === 'run' ? '已启动填写任务' : '已登记计划');
     $('#pub-title').value = '';
     $('#pub-video').value = '';
     $('#pub-covers').value = '';
@@ -295,6 +301,28 @@ async function doPublish(mode) {
     toast('没成功：' + e.message);
   } finally { btns.forEach(b => b.disabled = false); }
 }
+const worksFilter = { platform: '', account: '' };
+let worksAccounts = [];
+function paintWorks() {
+  const plat = $('#works-platform'), acc = $('#works-account');
+  if (!plat || !acc) return;
+  plat.value = worksFilter.platform;
+  const opts = worksAccounts.filter(a => !plat.value || a.platform === plat.value);
+  acc.innerHTML = '<option value="">全部账号</option>' + opts.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
+  acc.value = opts.some(a => a.id === worksFilter.account) ? worksFilter.account : '';
+  let count = 0;
+  for (const el of document.querySelectorAll('[data-works-id]')) {
+    el.hidden = !opts.some(a => a.id === el.dataset.worksId && (!acc.value || a.id === acc.value));
+    if (!el.hidden) count += Number(el.dataset.worksCount);
+  }
+  $('#works-count').textContent = `${count} 个作品`;
+}
+document.addEventListener('change', e => {
+  if (e.target.id === 'works-platform') { worksFilter.platform = e.target.value; worksFilter.account = ''; }
+  else if (e.target.id === 'works-account') worksFilter.account = e.target.value;
+  else return;
+  paintWorks();
+});
 async function vWorks() {
   const d = await api('/api/account-traffic').catch(e => ({ error: e.message }));
   if (!d || d.error) return `<div class="h1">作品</div><div class="panel empty">读不到账号作品：${esc(d?.error || '服务没响应')}</div>`;
@@ -305,14 +333,17 @@ async function vWorks() {
   const accIds = [...new Set([...statuses.map(s => s.id), ...accounts.map(a => a.id), ...Object.keys(byAcc)])];
   const running = (O.actions || []).some(a => a.type === 'metricsAccounts' && !a.done);
   const collect = `<button type="button" class="btn pri" data-account-action='${esc(JSON.stringify({ type: 'metricsAccounts' }))}' ${running ? 'disabled' : ''}>${running ? '采集中…' : '采集账号作品'}</button>`;
-  return `<div class="h1">作品</div><p class="lead">各平台、各账号已发布的作品和数据，点标题去平台看原文。</p>
-  <div class="btns">${collect}</div>
+  worksAccounts = accIds.map(id => ({ id, name: nameOf(id), platform: accounts.find(a => a.id === id)?.platform || id.split('@')[0] }));
+  const groups = [...new Set(worksAccounts.map(a => a.platform))];
+  return `<div class="delivery"><header class="delivery-head"><h1>作品</h1><p>按平台和账号查看已发布的作品。点击标题打开原作品。</p></header>
+  <div class="panel works-filter"><label>平台<select id="works-platform"><option value="">全部平台</option>${groups.map(p => `<option value="${esc(p)}">${esc(PN[p] || p)}</option>`).join('')}</select></label>
+  <label>账号<select id="works-account"></select></label><span id="works-count" aria-live="polite"></span><div class="btns">${collect}</div></div>
   ${accIds.map(id => {
     const st = statuses.find(s => s.id === id) || {};
     const list = byAcc[id] || [];
-    return `${sec(nameOf(id), `${list.length} 个作品${st.syncedAt ? ' · 上次采集 ' + when(st.syncedAt) : ' · 还没采集'}${st.error ? ' · ' + st.error : ''}`)}
-    <div class="panel"><div class="tw">${list.length ? `<table><thead><tr><th>作品</th><th>发布</th><th class="n">播放</th><th class="n">赞</th><th class="n">评论</th><th class="n">收藏</th><th class="n">转发</th></tr></thead><tbody>${list.map(v => `<tr><td>${safeUrl(v.url) ? `<a href="${safeUrl(v.url)}" target="_blank" rel="noopener">${esc(v.title)}</a>` : esc(v.title)}</td><td>${when(v.publishedAt) || '–'}</td><td class="n">${fmt(v.views)}</td><td class="n">${fmt(v.likes)}</td><td class="n">${fmt(v.comments)}</td><td class="n">${fmt(v.favorites)}</td><td class="n">${fmt(v.shares)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">这个账号还没有采到作品</div>'}</div></div>`;
-  }).join('') || '<div class="panel empty">还没配账号</div>'}`;
+    return `<section class="panel works-account" data-works-id="${esc(id)}" data-works-count="${list.length}">
+    <header><h2>${logo(id)}${esc(nameOf(id))}</h2><span>${list.length} 个作品 · ${st.syncedAt ? '上次采集 ' + esc(when(st.syncedAt)) : '还没采集'}${st.error ? ' · ' + esc(st.error) : ''}</span></header><div class="tw">${list.length ? `<table><thead><tr><th>作品</th><th>发布</th><th class="n">播放</th><th class="n">赞</th><th class="n">评论</th><th class="n">收藏</th><th class="n">转发</th></tr></thead><tbody>${list.map(v => `<tr><td>${safeUrl(v.url) ? `<a href="${safeUrl(v.url)}" target="_blank" rel="noopener">${esc(v.title)}</a>` : esc(v.title)}</td><td>${when(v.publishedAt) || '–'}</td><td class="n">${fmt(v.views)}</td><td class="n">${fmt(v.likes)}</td><td class="n">${fmt(v.comments)}</td><td class="n">${fmt(v.favorites)}</td><td class="n">${fmt(v.shares)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">这个账号还没有采到作品</div>'}</div></section>`;
+  }).join('') || '<div class="panel empty">还没配账号</div>'}</div>`;
 }
 
 function vArchive() {
@@ -399,16 +430,16 @@ async function vEpisode(id) {
       <div style="display:flex;gap:34px;flex-wrap:wrap;margin:6px 0 16px"><div><div class="lab" style="font-size:12px;color:var(--t3)">全平台播放</div><div class="val">${e.views > 1 ? fmt(e.views) : '–'}</div></div><div><div style="font-size:12px;color:var(--t3)">互动</div><div class="val">${e.views > 1 ? fmt(e.inter) : '–'}</div></div><div><div style="font-size:12px;color:var(--t3)">互动率</div><div class="val">${e.views > 1 ? pct(e.inter, e.views, 1) : '–'}</div></div><div><div style="font-size:12px;color:var(--t3)">已发布</div><div class="val">${e.tasks.filter(t => t.state === 'published').length}/${e.tasks.length}</div></div></div>
       <dl class="kv"><dt>发布时间</dt><dd>${e.publishAt ? when(e.publishAt) : e.schedule ? when(e.schedule) : '立即发布'}${e.publishAt && e.schedule ? `<span style="color:var(--t3);font-size:12px;margin-left:8px">计划 ${when(e.schedule)}</span>` : ''}</dd>${e.durationSec ? `<dt>时长</dt><dd>${Math.floor(e.durationSec / 60)} 分 ${Math.round(e.durationSec % 60)} 秒</dd>` : ''}${e.campaign ? `<dt>链接标记</dt><dd>${esc(e.campaign)}</dd>` : ''}<dt>工程里有</dt><dd>${e.files.map(esc).join('、') || '读不到工程目录'}</dd></dl>
       <div class="btns" style="margin-top:16px">${abtn({ type: 'sync', id: e.id }, '取链接、对状态', 'pri')}${abtn({ type: 'metrics', id: e.id }, '采这一期的流量')}</div></div></div>
-  ${todo.length ? `${sec('等你点发布')}<div class="panel">${todo.map(t => `<div class="prow">${logo(t.platform)}<span class="n" style="width:auto;margin-right:auto">${esc(PN[t.platform] || t.name)}<span style="color:var(--t3);margin-left:10px;font-size:12px">${esc(t.detail)}</span></span>${abtn({ type: 'mark', id: e.id, platform: t.platform, state: 'published' }, '我已发布', '', `确认「${t.name}」已经发出去了？`)}</div>`).join('')}</div>` : ''}
-  ${sec('各平台')}
-  <div class="panel"><div class="tw"><table><thead><tr><th>平台</th><th>状态</th><th>发布</th><th class="n">播放</th><th class="n">赞</th><th class="n">评论</th><th class="n">收藏</th><th class="n">转发</th><th class="n">互动率</th><th></th></tr></thead><tbody>
-    ${PL.map(p => e.tasks.find(t => t.platform === p)).filter(Boolean).map(t => { const m = t.m || {}, u = safeUrl(t.url); return `<tr><td>${logo(t.platform)}${esc(PN[t.platform] || t.name)}</td><td>${chip(t)}</td><td style="font-size:12.5px;color:var(--t3)">${t.publishedAt ? esc(String(t.publishedAt).slice(5, 16)) : '–'}</td><td class="n"><b>${fmt(m.views)}</b></td><td class="n">${fmt(m.likes)}</td><td class="n">${fmt(m.comments)}</td><td class="n">${fmt(m.favorites)}</td><td class="n">${fmt(m.shares)}</td><td class="n">${m.views ? pct(inter(m), m.views, 1) : '–'}</td><td class="n">${u ? `<a href="${u}" target="_blank" rel="noopener">打开 ↗</a>` : `<span style="color:var(--t3)">${esc(t.detail).slice(0, 18)}</span>`}</td></tr>`; }).join('')}</tbody></table></div></div>
+  ${todo.length ? `${sec('等你点发布')}<div class="panel">${todo.map(t => `<div class="prow">${logo(t.platform)}<span class="n" style="width:auto;margin-right:auto">${esc(t.name || PN[t.platform])}<span style="color:var(--t3);margin-left:10px;font-size:12px">${esc(t.detail)}</span></span>${abtn({ type: 'mark', id: e.id, platform: t.platform, state: 'published' }, '我已发布', '', `确认「${t.name}」已经发出去了？`)}</div>`).join('')}</div>` : ''}
+  ${sec('发布账号')}
+  <div class="panel"><div class="tw"><table><thead><tr><th>平台 / 账号</th><th>状态</th><th>发布</th><th class="n">播放</th><th class="n">赞</th><th class="n">评论</th><th class="n">收藏</th><th class="n">转发</th><th class="n">互动率</th><th></th></tr></thead><tbody>
+    ${e.tasks.map(t => { const m = t.m || {}, u = safeUrl(t.url); return `<tr><td>${logo(t.platform)}${esc(t.name || PN[t.platform])}</td><td>${chip(t)}</td><td style="font-size:12.5px;color:var(--t3)">${t.publishedAt ? esc(String(t.publishedAt).slice(5, 16)) : '–'}</td><td class="n"><b>${fmt(m.views)}</b></td><td class="n">${fmt(m.likes)}</td><td class="n">${fmt(m.comments)}</td><td class="n">${fmt(m.favorites)}</td><td class="n">${fmt(m.shares)}</td><td class="n">${m.views ? pct(inter(m), m.views, 1) : '–'}</td><td class="n">${u ? `<a href="${u}" target="_blank" rel="noopener">打开 ↗</a>` : `<span style="color:var(--t3)" title="${esc(t.detail)}">${esc(t.detail.slice(0, 18))}</span>${['planned','not_logged_in','failed'].includes(t.state) ? abtn({ type: 'fill', id: e.id, platform: t.platform }, '填写', '', `为「${t.name}」填写发布表单？如之前已上传，请先确认未发布。`) : ''}`}</td></tr>`; }).join('')}</tbody></table></div></div>
   ${e.reviews && e.reviews.length ? `${sec('复盘', '同龄对比：拿上一期发布后同样天数的数据比')}<div class="panel"><div class="tw"><table><thead><tr><th>发布后</th><th class="n">全平台播放</th><th class="n">互动率</th><th>上一期同龄</th><th class="n">对比</th><th class="n">期间涨粉</th>${O.siteOn && !O.siteSalesOnly ? '<th class="n">注册（按期）</th>' : ''}</tr></thead><tbody>
     ${e.reviews.map(r => `<tr><td><b>第 ${r.age} 天</b>${r.partial ? '<span style="color:var(--t3);font-size:12px;margin-left:6px">进行中</span>' : ''}</td><td class="n"><b>${fmt(r.views)}</b></td><td class="n">${pct(r.ints, r.views, 1)}</td><td>${r.prev ? `「${esc(r.prev.nick)}」${fmt(r.prev.views)}` : '<span style="color:var(--t3)">没有可比的上一期</span>'}</td><td class="n">${r.prev && r.prev.views ? (r.views >= r.prev.views ? `<b style="color:var(--good)">${(r.views / r.prev.views).toFixed(1)} 倍</b>` : `<b style="color:var(--crit)">${pct(r.views, r.prev.views, 0)}</b>`) : '–'}</td><td class="n">${r.fans ? (r.fans > 0 ? '+' : '') + fmt(r.fans) : '–'}</td>${O.siteOn && !O.siteSalesOnly ? `<td class="n">${r.conv ? fmt(r.conv.reg) : '–'}</td>` : ''}</tr>`).join('')}</tbody></table></div></div>` : ''}
   ${sec('播放走势', '每次采样一个点')}<div class="panel"><div class="chartbox" id="c-line"></div></div>
   ${a ? archiveNotesHTML(a) : ''}
   ${sec('当时发的文案', e.snapshotAt ? `存档于 ${when(e.snapshotAt)}` : '没有存档，显示的是工程目录里现在的内容')}
-  <div class="panel">${PL.map(p => e.tasks.find(t => t.platform === p)).filter(Boolean).map(t => `<details><summary>${logo(t.platform)}<b>${esc(PN[t.platform] || t.name)}</b><span>${esc(t.copy.title || t.copy.body.slice(0, 50))}</span></summary>${t.copy.title ? `<div class="copy"><b>${esc(t.copy.title)}</b></div>` : ''}${t.copy.body ? `<div class="copy">${esc(t.copy.body)}</div>` : ''}${t.copy.tags.length ? `<div style="margin-top:8px;font-size:12.5px;color:var(--t3)">${t.copy.tags.map(x => '#' + esc(x)).join('  ')}</div>` : ''}${t.shot ? `<img class="shot" loading="lazy" src="/shot?id=${encodeURIComponent(e.id)}&p=${t.platform}" alt="提交前的页面截图">` : ''}</details>`).join('')}</div>
+  <div class="panel">${e.tasks.map(t => `<details><summary>${logo(t.platform)}<b>${esc(t.name || PN[t.platform])}</b><span>${esc(t.copy.title || t.copy.body.slice(0, 50))}</span></summary>${t.copy.title ? `<div class="copy"><b>${esc(t.copy.title)}</b></div>` : ''}${t.copy.body ? `<div class="copy">${esc(t.copy.body)}</div>` : ''}${t.copy.tags.length ? `<div style="margin-top:8px;font-size:12.5px;color:var(--t3)">${t.copy.tags.map(x => '#' + esc(x)).join('  ')}</div>` : ''}${t.shot ? `<img class="shot" loading="lazy" src="/shot?id=${encodeURIComponent(e.id)}&p=${t.platform}" alt="提交前的页面截图">` : ''}</details>`).join('')}</div>
   ${sec('过程记录')}<div class="panel"><div class="mono">${e.logs.length ? e.logs.map(l => { let r = l.result || ''; try { const j = JSON.parse(r); r = [j.status, j.url, j.note].filter(Boolean).join('  '); } catch {} return `${when(l.ts)}  ${esc(PN[l.platform] || l.platform || '-')}  ${esc(l.action)}  ${esc(r)}`; }).join('\n') : '没有记录'}</div></div>`;
 }
 
@@ -630,6 +661,7 @@ async function render(forceSettingsRender = false) {
   if (key !== 'system' && settingsDirty && visibleForm) S = { ...S, ...readSettings(visibleForm) };
   const accountSettingsOpen = key === 'system' && $('#account-settings')?.open;
   app.innerHTML = topbar(O, key) + body;
+  if (key === 'works') paintWorks();
   if (accountSettingsOpen && $('#account-settings')) $('#account-settings').open = true;
   after();
   if (fsDraft != null) { const wh = $('#fs-webhook'); if (wh) wh.value = fsDraft; }
@@ -814,7 +846,7 @@ document.addEventListener('change', async (e) => {
   } catch (err) { toast(err.message); e.target.checked = I.site.enabled; }
   finally { e.target.disabled = false; }
 });
-addEventListener('hashchange', () => { if (!location.hash || location.hash === '#/traffic') load(); else render(); scrollTo(0, 0); });
+addEventListener('hashchange', () => { pubSpec = null; if (!location.hash || location.hash === '#/traffic') load(); else render(); scrollTo(0, 0); });
 addEventListener('resize', () => after());
 load(); setInterval(() => { if (!timer && !document.hidden && !document.querySelector('details[open]')) load(); }, 60000);
 </script>

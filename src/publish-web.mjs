@@ -6,6 +6,9 @@ import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
 import { config } from './feishu.mjs';
 import { pluginInfo } from './plugin.mjs';
+import { db } from './db.mjs';
+import { currentAccountTargets } from './account-collect.mjs';
+import { uidValid } from './publish-accounts.mjs';
 import { validateProject } from './validate.mjs';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url)), ROOT = path.resolve(DIR, '..');
@@ -14,9 +17,9 @@ const UP = path.join(config.rootPath || ROOT, '_uploads');
 const MAX_UPLOAD = 4 * 1024 * 1024 * 1024;
 
 const readJson = (req, cap = 1024 * 1024) => new Promise((resolve, reject) => {
-  let b = '', n = 0;
-  req.on('data', d => { n += d.length; if (n > cap) { reject(new Error('请求体太大')); req.destroy(); return; } b += d; });
-  req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { reject(new Error('请求格式不对')); } });
+  const chunks = []; let n = 0;
+  req.on('data', d => { n += d.length; if (n > cap) { reject(new Error('请求体太大')); req.destroy(); return; } chunks.push(d); });
+  req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch { reject(new Error('请求格式不对')); } });
   req.on('error', reject);
 });
 const csrfOk = (req) => {
@@ -32,16 +35,29 @@ async function platformSpecs() {
   const p = pluginInfo();
   if (!p.dir) return null;
   const { PLATFORMS } = await import(pathToFileURL(path.join(p.dir, 'lib', 'bundle.js')).href);
-  const ids = (config.batches || []).flat().filter(id => PLATFORMS[id] && id !== 'zsz');
-  return ids.map(id => {
+  const ids = [...new Set((config.batches || []).flat())].filter(id => PLATFORMS[id] && id !== 'zsz' && !(config.disabled || []).includes(id));
+  const direct = (process.env.HUB_DRIVER || config.driver || 'direct') === 'direct';
+  const accounts = ids.includes('bilibili') ? currentAccountTargets().filter(t => t.platform === 'bilibili') : [];
+  const identity = db.prepare('SELECT uid FROM account_traffic_identity WHERE platform=?');
+  return ids.flatMap(id => {
     const s = PLATFORMS[id];
-    return { id, name: s.name, fields: Object.entries(s.fields).map(([k, v]) => [k, v[0], v[1]]), tags: !!s.tags, topics: !!s.topics };
+    const spec = { id, platform: id, platformName: s.name, name: '默认账号', fields: Object.entries(s.fields).map(([k, v]) => [k, v[0], v[1]]), tags: !!s.tags, topics: !!s.topics };
+    if (id !== 'bilibili') return [spec];
+    const uids = accounts.map(t => t.uid || identity.get(t.id)?.uid || '');
+    return accounts.map((t, index) => {
+      const uid = uids[index];
+      const needsDirect = !direct && (t.accountId !== 'default' || accounts.length > 1);
+      const reason = needsDirect ? '多账号发布需要直连模式' : direct && uid && uids.filter(u => u === uid).length > 1 ? '多个账号绑定了同一个 UID，请在系统页检查' : direct && !uidValid(uid) ? '请先在系统页打开该账号登录，再去作品页采集以绑定 UID' : '';
+      return { ...spec, id: t.id, name: t.name.split(' · ').slice(1).join(' · ') || '默认账号', uid: direct ? uid : '', reason };
+    });
   });
 }
 
 export async function handlePublishRoutes(req, res, u, send) {
   if (u.pathname === '/api/publish-spec' && req.method === 'GET') {
-    const platforms = await platformSpecs();
+    let platforms;
+    try { platforms = await platformSpecs(); }
+    catch { return send(res, 400, { error: '读取发布配置失败，请检查系统账号及发布助手设置' }); }
     if (!platforms) return send(res, 200, { platforms: [], series: [] });
     let series = [];
     try { series = fs.readdirSync(config.rootPath, { withFileTypes: true }).filter(e => e.isDirectory() && !e.name.startsWith('_') && !e.name.startsWith('.')).map(e => e.name); } catch {}
@@ -75,17 +91,42 @@ export async function handlePublishRoutes(req, res, u, send) {
 }
 
 async function createProject(a) {
+  if (!a || typeof a !== 'object') throw Object.assign(new Error('请求格式不对'), { status: 400 });
   const series = String(a.series || '').replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 40) || '未分类';
   const title = String(a.title || '').replace(/[\\/:*?"<>|#]/g, '').trim().slice(0, 60);
+  if (series === '.' || series === '..') throw Object.assign(new Error('系列名称无效'), { status: 400 });
   if (!title) throw Object.assign(new Error('先填本期标题'), { status: 400 });
   if (!a.video || !a.video.token) throw Object.assign(new Error('先上传成片'), { status: 400 });
   const specs = await platformSpecs();
   if (!specs) throw Object.assign(new Error('麦田发布助手还没装好，没法校验'), { status: 500 });
-  const specOf = Object.fromEntries(specs.map(s => [s.id, s]));
+  const specOf = new Map(specs.map(s => [s.id, s]));
+  const selected = Object.entries(a.platforms || {});
+  const bad = message => Object.assign(new Error(message), { status: 400 });
+  if (!selected.length) throw bad('至少选择一个发布账号');
+  const platforms = {};
+  for (const [id, p] of selected) {
+    const spec = specOf.get(id);
+    if (!spec || spec.reason) throw bad(spec?.reason || '发布账号已停用或不存在，请刷新后重选');
+    if (!p || typeof p !== 'object' || p.skip) throw bad('请填写已选账号的文案');
+    if (spec.uid && p.accountUid !== spec.uid) throw bad('账号绑定已变更，请刷新后重选');
+    const o = {};
+    for (const [k] of spec.fields) o[k] = String(p[k] ?? '').trim();
+    const label = `${spec.platformName} · ${spec.name}`;
+    if (!Object.values(o).some(Boolean)) throw bad(`请填写 ${label} 的文案`);
+    for (const k of ['tags', 'topics']) {
+      if (!spec[k] || !Array.isArray(p[k])) continue;
+      const list = p[k].map(v => String(v).trim()).filter(Boolean);
+      if (list.length) o[k] = k === 'topics' ? list.map(v => v.startsWith('#') ? v : '#' + v) : list;
+    }
+    platforms[id] = { ...o, accountName: label, ...(spec.uid ? { accountUid: spec.uid } : {}) };
+  }
+  const schedule = a.schedule ? Date.parse(a.schedule) : null;
+  if (schedule !== null && (!Number.isFinite(schedule) || schedule <= Date.now() + 2 * 3600e3 || schedule > Date.now() + 14 * 86400e3)) throw bad('定时时间须在 2 小时后、14 天内');
 
   // 上传的文件挪进工程目录
   const upFile = (token) => {
-    const t = String(token || '').replace(/[^\w]/g, '');
+    const t = String(token || '');
+    if (!/^[a-f0-9]{16}$/.test(t)) throw bad('上传凭据无效，重新上传');
     const d = path.join(UP, t);
     let names = []; try { names = fs.readdirSync(d); } catch {}
     if (!names.length) throw Object.assign(new Error('上传的文件找不到了，重新上传'), { status: 400 });
@@ -118,38 +159,11 @@ async function createProject(a) {
     covers[key] = rel;
   }
 
-  // 平台文案：没填任何内容的平台自动跳过
-  const platforms = {};
-  for (const [id, raw] of Object.entries(a.platforms || {})) {
-    const spec = specOf[id];
-    if (!spec) continue;
-    const p = raw && typeof raw === 'object' ? raw : {};
-    if (p.skip) { platforms[id] = { skip: String(p.skip).slice(0, 60) || '手动跳过' }; continue; }
-    const o = {};
-    let filled = false;
-    for (const [k] of spec.fields) {
-      const val = String(p[k] ?? '');
-      if (val.trim()) filled = true;
-      o[k] = val;
-    }
-    const listKey = spec.tags ? 'tags' : spec.topics ? 'topics' : null;
-    if (listKey) {
-      let list = p[listKey];
-      if (typeof list === 'string') list = list.split(/[\s,，、#]+/).filter(Boolean);
-      if (Array.isArray(list)) {
-        list = list.map(t => String(t).trim()).filter(Boolean);
-        if (listKey === 'topics') list = list.map(t => t.startsWith('#') ? t : '#' + t);
-        if (list.length) { o[listKey] = list; filled = true; }
-      }
-    }
-    if (!filled) { platforms[id] = { skip: '网页里没填内容' }; continue; }
-    o.covers = Object.keys(covers);
-    platforms[id] = o;
-  }
+  for (const p of Object.values(platforms)) p.covers = Object.keys(covers);
 
   const id = crypto.randomBytes(4).toString('hex');
   const pj = { version: 1, id, episode: n, name: `${series} · 第${n}期｜${title}`, video: videoName, covers, platforms };
-  if (a.schedule) { const t = Date.parse(a.schedule); if (!isNaN(t)) pj.schedule = new Date(t).toISOString(); }
+  if (schedule !== null) pj.schedule = new Date(schedule).toISOString();
   fs.writeFileSync(path.join(dir, 'publish.json'), JSON.stringify(pj, null, 2));
 
   const r = await validateProject(dir);
@@ -157,15 +171,13 @@ async function createProject(a) {
     fs.rmSync(dir, { recursive: true, force: true });
     throw Object.assign(new Error('校验没过，工程已撤销，改好再交'), { status: 400, text: r.text });
   }
-  // 登记计划
-  let planOut = '';
-  try { planOut = execFileSync(process.execPath, [HUB, 'plan', dir], { cwd: ROOT, timeout: 60000, env: { ...process.env, HUB_NO_WEB: '1' }, encoding: 'utf8' }); } catch (e) { planOut = e.message; }
-  // 开跑：没定时（或定时已过）才自动跑；有定时的交给守护进程到点跑
-  let ran = false;
-  const schedOk = pj.schedule && Date.parse(pj.schedule) > Date.now() + 2 * 3600e3;
-  if (a.run && !schedOk) {
-    spawn(process.execPath, [HUB, 'run', dir], { cwd: ROOT, detached: true, stdio: 'ignore', env: { ...process.env, HUB_NO_WEB: '1' } }).unref();
-    ran = true;
+  // “只登记”不会启动上传；有定时时间也在点击“开始填写”后把时间交给平台。
+  const env = { ...process.env, HUB_NO_WEB: '1' };
+  const planOut = execFileSync(process.execPath, [HUB, 'plan', dir], { cwd: ROOT, timeout: 60000, env, encoding: 'utf8' });
+  if (a.run) {
+    const child = spawn(process.execPath, [HUB, 'run', dir], { cwd: ROOT, detached: true, stdio: 'ignore', env });
+    await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+    child.unref();
   }
-  return { ok: true, id, name: pj.name, dir, text: `${r.text}\n${planOut.trim()}\n${ran ? '已开跑：专用 Chrome 会分批去各平台填写；国内平台填好后等你去点「发布」' : schedOk ? '已登记定时计划，到点守护进程自动跑' : '已登记计划（没开跑）'}` };
+  return { ok: true, id, name: pj.name, dir, text: `${r.text}\n${planOut.trim()}\n${a.run ? '已启动填写任务。B站等国内平台需核对后手动发布。' : '已登记计划，未启动填写。'}` };
 }

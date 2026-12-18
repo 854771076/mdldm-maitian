@@ -26,6 +26,7 @@ import { learnOn, learnUrl, GROUP_URL } from './learn.mjs';
 import { validateProject } from './validate.mjs';
 import { STORE_URL, pluginInfo } from './plugin.mjs';
 import { xExisting, xSubmit, ytRows, ytSubmit, zszCourses, douyinTopics, igExisting, igSubmit, threadsExisting, threadsSubmit } from './checks.mjs';
+import { accountBound, assistantProject, basePlatform, resolvePublishAccount, taskName } from './publish-accounts.mjs';
 import { holdPublishLock } from './publish-lock.mjs';
 // 出错时附一次交流群和教程入口；每天最多一次，不刷屏（config.learnLinks = false 关掉）
 function helpTip() {
@@ -63,7 +64,7 @@ function bjTime(v) {
 const projectOf = (ep, pj) => ({ dir: path.relative(config.rootPath, ep.dir), data: pj });
 // 停用的平台：config.disabled（系统页里开关）。从登录、体检、保活、发布、采粉丝里都去掉
 // 每次现读 config.disabled：网页「系统 → 平台」改的是同一个 config 对象，守护进程不用重启就生效
-export const DISABLED = { has: (id) => (config.disabled || []).includes(id) };
+export const DISABLED = { has: (id) => (config.disabled || []).includes(basePlatform(id)) };
 const ALL_IDS = ['bilibili', 'xhs', 'douyin', 'channels', 'youtube', 'x', 'instagram', 'threads', ...(config.batches?.flat().includes('kuaishou') ? ['kuaishou'] : []), ...(config.batches?.flat().includes('zhihu') ? ['zhihu'] : []), ...(config.batches?.flat().includes('wechat') ? ['wechat'] : []), 'zsz'];
 // 每次都重算：知识站可能在系统页停用（SITE 热更新），停用的平台由 config.disabled 决定
 const canPublish = id => id !== 'zsz' || !SITE?.salesOnly;
@@ -74,19 +75,51 @@ const LOGIN_PAGES = { wechat: 'https://mp.weixin.qq.com/', bilibili: 'https://me
 const BATCHES = () => { const b = config.batches || []; const rest = ALL_IDS.filter(id => !b.flat().includes(id)); return rest.length ? [...b, rest] : b; };
 
 function table(eid) {
-  return getTasks(eid).map(t => `${NAMES[t.platform] || t.platform}：${STATE_CN[t.state] || t.state}${t.detail ? `（${t.detail.slice(0, 80)}）` : ''}${t.url ? ` ${t.url}` : ''}`).join('\n');
+  return getTasks(eid).map(t => `${taskName(t.platform, null, NAMES[t.platform])}：${STATE_CN[t.state] || t.state}${t.detail ? `（${t.detail.slice(0, 80)}）` : ''}${t.url ? ` ${t.url}` : ''}`).join('\n');
 }
 
-async function runBatch(ep, pj, batch) {
+async function withPublishingAccount(pj, id, fn) {
+  const { currentAccountTargets, bilibiliUid } = await import('./account-collect.mjs');
+  const uid = pj.platforms[id].accountUid;
+  const target = resolvePublishAccount(currentAccountTargets(), id, uid, drv.mode);
+  return drv.withTrafficBrowser(target, async () => {
+    const check = async () => {
+      if (await bilibiliUid() !== uid) throw new Error('登录账号 UID 与计划不符，已停止该账号的操作');
+    };
+    await check();
+    return fn(assistantProject(pj, id), check);
+  });
+}
+
+async function runBilibiliAccount(ep, pj, id) {
+  const label = taskName(id, pj.platforms[id], NAMES[id]);
+  try {
+    await withPublishingAccount(pj, id, async project => {
+      setTask(ep.id, id, 'pending', '已核对账号，准备填写');
+      const result = await runBatch(ep, project, ['bilibili'], id);
+      if (result[id]?.state === 'filled') {
+        setTask(ep.id, id, 'awaiting_user', pj.schedule ? '请在该账号的 Chrome 核对后点「定时发布」' : '请在该账号的 Chrome 核对后点发布');
+      } else if (!result[id] || ['pending', 'running'].includes(result[id].state)) {
+        setTask(ep.id, id, 'failed', '填写未完成，请检查该账号的 Chrome');
+      }
+    });
+  } catch (e) {
+    setTask(ep.id, id, 'failed', e.message);
+    await notify(`❌ ${ep.name}\n${label}：${e.message}`);
+  }
+}
+
+async function runBatch(ep, pj, batch, accountId) {
   log(ep.id, batch.join(','), 'start-batch', drv.mode);
   const last = {};
   const onState = (s) => {
     const state = mapState(s.status), tail = (s.logs || []).filter(l => l.kind === 'err').slice(-1)[0];
     const detail = state === 'running' ? strip(s.status) : (state === 'filled' ? '' : (tail ? tail.msg : s.status));
-    last[s.id] = { state, tabId: s.tabId, logs: s.logs || [] };
-    if (setTask(ep.id, s.id, state, detail, { tabId: s.tabId })) {
-      log(ep.id, s.id, 'state', `${s.status} ${detail}`);
-      if (state === 'failed' || state === 'not_logged_in') notify(`❌ ${ep.name}\n${NAMES[s.id]}：${STATE_CN[state]}，${detail}${helpTip()}`);
+    const id = accountId || s.id;
+    last[id] = { state, tabId: s.tabId, logs: s.logs || [] };
+    if (setTask(ep.id, id, state, detail, { tabId: s.tabId })) {
+      log(ep.id, id, 'state', `${s.status} ${detail}`);
+      if (state === 'failed' || state === 'not_logged_in') notify(`❌ ${ep.name}\n${taskName(id, pj.platforms[s.id], NAMES[s.id])}：${STATE_CN[state]}，${detail}${helpTip()}`);
     }
   };
   await drv.runBatch(projectOf(ep, pj), batch, onState, () => notify(`⚠️ ${ep.name}\n浏览器 2 分钟没响应，可能有弹窗卡住了，请看一眼`));
@@ -195,7 +228,7 @@ async function run() {
   // 停用的平台：直接标跳过，不参与这一轮
   const off = todo.filter(id => DISABLED.has(id));
   for (const id of off) setTask(ep.id, id, 'skipped', '已在系统里停用');
-  if (off.length) { todo = todo.filter(id => !DISABLED.has(id)); console.log(`已停用、跳过：${off.map(i => NAMES[i]).join('、')}`); }
+  if (off.length) { todo = todo.filter(id => !DISABLED.has(id)); console.log(`已停用、跳过：${off.map(i => taskName(i, pj.platforms[i], NAMES[i])).join('、')}`); }
   // 知识站已停用（系统页开关）：不进这一轮
   if (!SITE && todo.includes('zsz')) { setTask(ep.id, 'zsz', 'skipped', '已在系统里停用'); todo = todo.filter(i => i !== 'zsz'); console.log('知识站已停用，跳过'); }
   // X 长文模式（长文 + 视频帖引用长文）：不走插件填写，定时前 25 分钟由守护进程调长文脚本
@@ -207,16 +240,23 @@ async function run() {
 
   // 防重 1：库里已经到位的不再跑
   const locked = todo.filter(id => LOCKED.includes((getTask(ep.id, id) || {}).state));
-  if (locked.length && !force) { console.log(`已到位、跳过：${locked.map(i => NAMES[i]).join('、')}（确实要重跑加 --force）`); todo = todo.filter(i => !locked.includes(i)); }
+  if (locked.length && !force) { console.log(`已到位、跳过：${locked.map(i => taskName(i, pj.platforms[i], NAMES[i])).join('、')}（确实要重跑加 --force）`); todo = todo.filter(i => !locked.includes(i)); }
   if (!todo.length) { console.log('没有要跑的平台。\n' + table(ep.id)); return; }
-
-  await drv.ensure();
-  if (await drv.busy()) throw new Error('插件里还有一轮在跑，等它结束或先停掉');
 
   // 防重 2：同一期同一时间只有一个进程能上传（daemon、手工 hub run、网页拉起的 hub run）
   let lockLost = null;
   const held = holdPublishLock(ep.id, { onLost(e) { lockLost = e; } });
   try {
+  const accounts = todo.filter(id => accountBound(id, pj.platforms[id]));
+  todo = todo.filter(id => !accounts.includes(id));
+  for (const id of accounts) {
+    if (lockLost) throw lockLost;
+    held.touch();
+    if (force || !LOCKED.includes(getTask(ep.id, id)?.state)) await runBilibiliAccount(ep, pj, id);
+  }
+  if (!todo.length) { await notify(`📋 ${ep.name} 本轮结束\n${table(ep.id)}`); return; }
+  await drv.ensure();
+  if (await drv.busy()) throw new Error('插件里还有一轮在跑，等它结束或先停掉');
   // 防重 3：平台上已经有了的不再跑。查重失败则停住，不当成没有重复。
   if (todo.includes('x')) { const r = await lookupExisting(ep, 'x', () => xExisting(pj.platforms.x.text)); if (!r.ok) todo = todo.filter(i => i !== 'x'); else if (r.value) { setTask(ep.id, 'x', r.value.state, r.value.detail, { url: r.value.url }); todo = todo.filter(i => i !== 'x'); console.log('X 上已经有这条，跳过'); } }
   if (todo.includes('youtube')) { const r = await lookupExisting(ep, 'youtube', () => ytRows(pj.platforms.youtube.title), { fail: (rows) => rows == null ? 'YouTube Studio 列表没读到' : '' }); if (!r.ok) todo = todo.filter(i => i !== 'youtube'); else if (r.value.length) {
@@ -289,11 +329,27 @@ async function run() {
 // 取链接、更新状态；写 NAS 的 发布记录.json，回填发布素材 md 头部的「已发布」行
 async function sync(ep, ids, quiet = false) {
   const pj = loadProject(ep.dir);
-  ids = (ids || Object.keys(pj.platforms)).filter(i => canPublish(i) && pj.platforms[i] && !pj.platforms[i].skip);
+  ids = (ids || Object.keys(pj.platforms)).filter(i => canPublish(i) && !DISABLED.has(i) && pj.platforms[i] && !pj.platforms[i].skip);
   if (!ids.length) return false;
-  await drv.ensure();
-  const before = table(ep.id);
-  const r = await drv.links(projectOf(ep, pj), ids);
+  const before = table(ep.id), r = {};
+  const regular = ids.filter(id => !accountBound(id, pj.platforms[id]));
+  if (regular.length) {
+    await drv.ensure();
+    Object.assign(r, await drv.links(projectOf(ep, pj), regular));
+  }
+  for (const id of ids.filter(id => accountBound(id, pj.platforms[id]))) {
+    try {
+      const result = await withPublishingAccount(pj, id, async (project, check) => {
+        const links = await drv.links(projectOf(ep, project), ['bilibili']);
+        await check();
+        return links.bilibili;
+      });
+      if (result) r[id] = result;
+    } catch (e) {
+      log(ep.id, id, 'links-error', e.message);
+      if (!quiet) console.error(`${taskName(id, pj.platforms[id], NAMES[id])}：${e.message}`);
+    }
+  }
   let touchedPlat = false;
   for (const [id, v] of Object.entries(r)) {
     const state = /定时|审核|转码/.test(v.status || '') ? 'scheduled' : v.url || /已发布|已上线/.test(v.status || '') ? 'published' : null;
@@ -311,7 +367,7 @@ async function sync(ep, ids, quiet = false) {
       const m = typeof v.time === 'string' && v.time.match(/(\d{4})\D+(\d{1,2})\D+(\d{1,2})\D+(\d{1,2}):(\d{2})/);
       if (m) t = Date.parse(`${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}T${m[4].padStart(2, '0')}:${m[5]}:00+08:00`);
       if (t && Math.abs(t - Date.parse(pj.schedule)) > 60000 && Date.now() - (+getMeta(`timewarn:${ep.id}:${id}`) || 0) > 60 * 60000 && (setMeta(`timewarn:${ep.id}:${id}`, Date.now()), true)) {
-        await notify(`⚠️ ${ep.name}\n${NAMES[id]}平台上记录的定时是 ${new Date(t + 8 * 3600e3).toISOString().slice(0, 16).replace('T', ' ')}，计划是 ${pj.schedule.slice(0, 16).replace('T', ' ')}，请去作品管理改`);
+        await notify(`⚠️ ${ep.name}\n${taskName(id, pj.platforms[id], NAMES[id])}平台上记录的定时是 ${new Date(t + 8 * 3600e3).toISOString().slice(0, 16).replace('T', ' ')}，计划是 ${pj.schedule.slice(0, 16).replace('T', ' ')}，请去作品管理改`);
       }
     }
   }
@@ -320,11 +376,11 @@ async function sync(ep, ids, quiet = false) {
     saveSnapshot(ep.id, pj, true);
   }
   const tasks = getTasks(ep.id);
-  try { fs.writeFileSync(path.join(ep.dir, '发布记录.json'), JSON.stringify({ updatedAt: new Date().toISOString(), platforms: Object.fromEntries(tasks.map(t => [t.platform, { name: NAMES[t.platform], state: STATE_CN[t.state] || t.state, url: t.url || '', detail: t.detail || '' }])) }, null, 2) + '\n'); } catch (e) { console.error('发布记录没写进 NAS：' + e.message); }
+  try { fs.writeFileSync(path.join(ep.dir, '发布记录.json'), JSON.stringify({ updatedAt: new Date().toISOString(), platforms: Object.fromEntries(tasks.map(t => [t.platform, { name: taskName(t.platform, pj.platforms[t.platform], NAMES[t.platform]), state: STATE_CN[t.state] || t.state, url: t.url || '', detail: t.detail || '' }])) }, null, 2) + '\n'); } catch (e) { console.error('发布记录没写进 NAS：' + e.message); }
   try {
     const md = pj.source && path.join(os.homedir(), 'doc', pj.source);
     if (md && fs.existsSync(md)) {
-      const line = '> 已发布：' + tasks.map(t => `${NAMES[t.platform]} ${STATE_CN[t.state] || t.state}${t.url ? ` ${t.url}` : ''}`).join('；') + `（发布中控 ${new Date().toLocaleString('zh-CN', { hour12: false })} 更新）  `;
+      const line = '> 已发布：' + tasks.map(t => `${taskName(t.platform, null, NAMES[t.platform])} ${STATE_CN[t.state] || t.state}${t.url ? ` ${t.url}` : ''}`).join('；') + `（发布中控 ${new Date().toLocaleString('zh-CN', { hour12: false })} 更新）  `;
       const s = fs.readFileSync(md, 'utf8');
       if (/^> 已发布：.*$/m.test(s)) fs.writeFileSync(md, s.replace(/^> 已发布：.*$/m, line));
     }
@@ -346,12 +402,12 @@ async function collectMetrics(ep) {
   for (const t of tasks) {
     const fn = collectors[t.platform], p = pj.platforms[t.platform];
     let m = null; try { m = await fn({ url: t.url, p, detail: t.detail }); } catch (e) { log(ep.id, t.platform, 'metrics-error', e.message); }
-    if (!m) { lines.push(`${NAMES[t.platform]}：没读到`); continue; }
+    if (!m) { lines.push(`${taskName(t.platform, null, NAMES[t.platform])}：没读到`); continue; }
     saveMetric(day, ep.id, t.platform, m); any = true;
     const prev = prevMetric(ep.id, t.platform, day), d = prev && m.views != null && prev.views != null ? m.views - prev.views : null;
     total += m.views || 0; totalDelta += d || 0;
     const f = (k, v) => v == null ? '' : `｜${k} ${v}`;
-    lines.push(`${NAMES[t.platform]}：播放 ${m.views ?? '-'}${d != null ? `（${d >= 0 ? '+' : ''}${d}）` : ''}${f('赞', m.likes)}${f('评', m.comments)}${f('藏', m.favorites)}${f('转', m.shares)}${Object.entries(m.extra || {}).filter(([, v]) => v).map(([k, v]) => f(k, v)).join('')}`);
+    lines.push(`${taskName(t.platform, null, NAMES[t.platform])}：播放 ${m.views ?? '-'}${d != null ? `（${d >= 0 ? '+' : ''}${d}）` : ''}${f('赞', m.likes)}${f('评', m.comments)}${f('藏', m.favorites)}${f('转', m.shares)}${Object.entries(m.extra || {}).filter(([, v]) => v).map(([k, v]) => f(k, v)).join('')}`);
     await drv.sleep(3000);   // 一个一个来，放慢
   }
   if (!lines.length) return null;
@@ -562,7 +618,7 @@ async function daemon() {
       if (waiting.length && every(`remind:${ep.id}`, 20 * MIN)) {
         const changed = await sync(ep, waiting.map(t => t.platform), true).catch(() => false);
         const still = getTasks(ep.id).filter(t => canPublish(t.platform) && t.state === 'awaiting_user');
-        if (still.length && !changed) await notify(`⏰ ${ep.name}\n还在等你点发布：${still.map(t => `${NAMES[t.platform]}${t.detail && t.detail.startsWith('查重失败') ? `（${t.detail.slice(0, 80)}）` : ''}`).join('、')}${sched ? `\n定时时间 ${ep.schedule.replace('T', ' ').slice(0, 16)}` : ''}`);
+        if (still.length && !changed) await notify(`⏰ ${ep.name}\n还在等你点发布：${still.map(t => `${taskName(t.platform, null, NAMES[t.platform])}${t.detail && t.detail.startsWith('查重失败') ? `（${t.detail.slice(0, 80)}）` : ''}`).join('、')}${sched ? `\n定时时间 ${ep.schedule.replace('T', ' ').slice(0, 16)}` : ''}`);
       }
       if (unsettled.length && linkCheckDue(sched, Date.parse(ep.created_at), Number(getMeta(`sync:${ep.id}`)), Date.now()) && every(`sync:${ep.id}`, 30 * MIN)) {
         await sync(ep, unsettled.map(t => t.platform), true).catch((e) => console.error('sync 出错：' + e.message));
