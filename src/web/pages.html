@@ -213,29 +213,37 @@ function vCalendar() {
 let pubSpec = null;
 const PUB_LAB = { title: '标题', desc: '简介', body: '正文', text: '正文', caption: '文案', shortTitle: '短标题' };
 const PUB_LONG = new Set(['desc', 'body', 'text', 'caption']);
-const pubChoices = () => [...document.querySelectorAll('[data-pub-on]:not(:disabled)')];
+const pubChoices = (scope = document) => [...scope.querySelectorAll('[data-pub-on]:not(:disabled)')];
+const pubBulkChoices = button => pubChoices(button.closest('.delivery-platform') || document);
 function paintPubScope() {
   const choices = pubChoices();
   const picks = choices.filter(cb => cb.checked);
   for (const cb of choices) cb.closest('.pub-account').classList.toggle('picked', cb.checked);
-  const all = $('#pub-all');
-  if (all) {
-    all.checked = choices.length > 0 && picks.length === choices.length;
-    all.indeterminate = picks.length > 0 && !all.checked;
+  for (const button of document.querySelectorAll('[data-pub-bulk]')) {
+    const scope = pubBulkChoices(button);
+    const all = scope.length > 0 && scope.every(cb => cb.checked);
+    button.textContent = button.id === 'pub-all' ? (all ? '取消全平台全选' : '全平台全选') : (all ? '取消全选' : '全选账号');
+    const platform = button.dataset.pubBulk;
+    if (platform) button.setAttribute('aria-label', `${platform}：${button.textContent}`);
   }
   const count = $('#pub-count');
   if (count) count.textContent = picks.length ? `已选 ${picks.length} 个发布账号` : '请选择发布账号';
 }
-document.addEventListener('change', e => {
-  if (e.target.id === 'pub-all') for (const cb of pubChoices()) cb.checked = e.target.checked;
-  if (e.target.matches('#pub-all, [data-pub-on]')) paintPubScope();
+document.addEventListener('click', e => {
+  const button = e.target.closest('[data-pub-bulk]');
+  if (!button) return;
+  const choices = pubBulkChoices(button);
+  const select = !choices.every(cb => cb.checked);
+  for (const cb of choices) cb.checked = select;
+  paintPubScope();
 });
+document.addEventListener('change', e => { if (e.target.matches('[data-pub-on]')) paintPubScope(); });
 async function vPublish() {
   if (!pubSpec) pubSpec = await api('/api/publish-spec');
   const { platforms, series } = pubSpec;
   const canChoose = platforms.some(p => !p.reason);
   const groups = [...new Set(platforms.map(p => p.platform))];
-  return `<div class="delivery"><header class="delivery-head"><h1>一键发布</h1><p>上传一次成片，为每个账号单独填写文案。B站等国内平台需在创作者后台核对后发布。</p></header>
+  return `<div class="delivery"><header><h1 class="h1">一键发布</h1><p class="lead">上传一次成片，为每个账号单独填写文案。B站等国内平台需在创作者后台核对后发布。</p></header>
   <section class="panel delivery-files"><h2>1. 准备素材</h2><div class="delivery-grid">
     <label>本期标题<input id="pub-title" maxlength="60" placeholder="用于生成工程名"></label>
     <label>系列<input id="pub-series" list="pub-series-list" placeholder="未分类"><datalist id="pub-series-list">${series.map(s => `<option value="${esc(s)}">`).join('')}</datalist></label>
@@ -243,11 +251,14 @@ async function vPublish() {
     <label>封面（可多选，文件名可带比例）<input id="pub-covers" type="file" accept="image/*" multiple></label>
     <label>平台定时时间（可选，2 小时后至 14 天内）<input id="pub-sched" type="datetime-local"></label>
   </div></section>
-  <div class="delivery-step"><h2>2. 选择账号、填写文案</h2>
-    ${canChoose ? '<label class="pub-pick pub-select-all"><input id="pub-all" type="checkbox">全选</label>' : ''}</div>
+  <div class="sec delivery-step"><h2>2. 选择账号、填写文案</h2>
+    ${canChoose ? '<button type="button" class="btn" id="pub-all" data-pub-bulk>全平台全选</button>' : ''}</div>
   ${groups.map(id => {
     const list = platforms.filter(p => p.platform === id);
-    return `<section class="panel delivery-platform"><h3>${logo(id)}${esc(list[0].platformName)} <span>${list.length} 个账号</span></h3>
+    const platformName = esc(list[0].platformName);
+    return `<section class="panel delivery-platform"><header class="ph pub-platform-head"><h3>${logo(id)}${platformName}</h3>
+    <span class="pub-platform-count">${list.length} 个账号</span>
+    ${list.some(p => !p.reason) ? `<button type="button" class="btn" data-pub-bulk="${platformName}" aria-label="${platformName}：全选账号">全选账号</button>` : ''}</header>
     ${list.map(p => `<div class="pub-account"><label class="pub-pick"><input type="checkbox" data-pub-on="${esc(p.id)}" ${p.reason ? 'disabled' : ''}>
       <span><b>${esc(p.name)}</b>${p.uid ? `<small>UID ${esc(p.uid)}</small>` : ''}</span></label>
       ${p.reason ? `<div class="pub-reason">${esc(p.reason)} <a href="#/system">前往系统设置</a></div>` : `<div class="pub-fields delivery-grid">
@@ -319,6 +330,7 @@ function paintWorks() {
   const plat = $('#works-platform'), acc = $('#works-account');
   if (!plat || !acc) return;
   plat.value = worksFilter.platform;
+  if (plat.selectedIndex < 0) plat.value = '';
   const opts = worksAccounts.filter(a => !plat.value || a.platform === plat.value);
   acc.innerHTML = '<option value="">全部账号</option>' + opts.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
   acc.value = opts.some(a => a.id === worksFilter.account) ? worksFilter.account : '';
@@ -327,7 +339,7 @@ function paintWorks() {
     el.hidden = !opts.some(a => a.id === el.dataset.worksId && (!acc.value || a.id === acc.value));
     if (!el.hidden) count += Number(el.dataset.worksCount);
   }
-  $('#works-count').textContent = `${count} 个作品`;
+  $('#works-count').textContent = `共 ${fmt(count)} 个作品`;
 }
 document.addEventListener('change', e => {
   if (e.target.id === 'works-platform') { worksFilter.platform = e.target.value; worksFilter.account = ''; }
@@ -337,25 +349,37 @@ document.addEventListener('change', e => {
 });
 async function vWorks() {
   const d = await api('/api/account-traffic').catch(e => ({ error: e.message }));
-  if (!d || d.error) return `<div class="h1">作品</div><div class="panel empty">读不到账号作品：${esc(d?.error || '服务没响应')}</div>`;
+  if (!d || d.error) return `<h1 class="h1">作品</h1><div class="panel works-empty" role="status">读不到账号作品：${esc(d?.error || '服务没响应')}</div>`;
   const { accounts, videos, statuses } = d;
   const nameOf = id => accounts.find(a => a.id === id)?.name || id;
   const byAcc = {};
   for (const v of videos) (byAcc[v.platform] ||= []).push(v);
-  const accIds = [...new Set([...statuses.map(s => s.id), ...accounts.map(a => a.id), ...Object.keys(byAcc)])];
+  const accIds = [...new Set([...accounts.map(a => a.id), ...Object.keys(byAcc)])];
   const running = (O.actions || []).some(a => a.type === 'metricsAccounts' && !a.done);
   const collect = `<button type="button" class="btn pri" data-account-action='${esc(JSON.stringify({ type: 'metricsAccounts' }))}' ${running ? 'disabled' : ''}>${running ? '采集中…' : '采集账号作品'}</button>`;
   worksAccounts = accIds.map(id => ({ id, name: nameOf(id), platform: accounts.find(a => a.id === id)?.platform || id.split('@')[0] }));
   const groups = [...new Set(worksAccounts.map(a => a.platform))];
-  return `<div class="delivery"><header class="delivery-head"><h1>作品</h1><p>按平台和账号查看已发布的作品。点击标题打开原作品。</p></header>
-  <div class="panel works-filter"><label>平台<select id="works-platform"><option value="">全部平台</option>${groups.map(p => `<option value="${esc(p)}">${esc(PN[p] || p)}</option>`).join('')}</select></label>
-  <label>账号<select id="works-account"></select></label><span id="works-count" aria-live="polite"></span><div class="btns">${collect}</div></div>
-  ${accIds.map(id => {
+  return `<div class="delivery works-page">
+  <header class="works-heading"><div><h1 class="h1">作品</h1><p class="lead">按平台和账号查看已发布作品及互动数据。</p></div>${accIds.length ? collect : ''}</header>
+  ${accIds.length ? `<div class="works-filter" role="group" aria-label="筛选作品">
+    <label>平台<select id="works-platform"><option value="">全部平台</option>${groups.map(p => `<option value="${esc(p)}">${esc(PN[p] || p)}</option>`).join('')}</select></label>
+    <label>账号<select id="works-account"></select></label><span id="works-count" aria-live="polite"></span>
+  </div>` : '<div class="panel works-empty">还没有可查看的账号。<a href="#/system">前往系统设置</a></div>'}
+  <div class="works-grid">${accIds.map(id => {
     const st = statuses.find(s => s.id === id) || {};
     const list = byAcc[id] || [];
     return `<section class="panel works-account" data-works-id="${esc(id)}" data-works-count="${list.length}">
-    <header><h2>${logo(id)}${esc(nameOf(id))}</h2><span>${list.length} 个作品 · ${st.syncedAt ? '上次采集 ' + esc(when(st.syncedAt)) : '还没采集'}${st.error ? ' · ' + esc(st.error) : ''}</span></header><div class="tw">${list.length ? `<table><thead><tr><th>作品</th><th>发布</th><th class="n">播放</th><th class="n">赞</th><th class="n">评论</th><th class="n">收藏</th><th class="n">转发</th></tr></thead><tbody>${list.map(v => `<tr><td>${safeUrl(v.url) ? `<a href="${safeUrl(v.url)}" target="_blank" rel="noopener">${esc(v.title)}</a>` : esc(v.title)}</td><td>${when(v.publishedAt) || '–'}</td><td class="n">${fmt(v.views)}</td><td class="n">${fmt(v.likes)}</td><td class="n">${fmt(v.comments)}</td><td class="n">${fmt(v.favorites)}</td><td class="n">${fmt(v.shares)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">这个账号还没有采到作品</div>'}</div></section>`;
-  }).join('') || '<div class="panel empty">还没配账号</div>'}</div>`;
+      <header class="works-account-head"><div class="ph"><h2>${logo(id)}${esc(nameOf(id))}</h2><span class="works-size">${fmt(list.length)} 个作品</span></div>
+      <span class="works-synced">${st.syncedAt ? '上次采集 ' + when(st.syncedAt) : '尚未采集'}</span></header>
+      ${st.error ? `<p class="works-error">采集提示：${esc(st.error)}</p>` : ''}
+      ${list.length ? `<ul class="works-list" role="list">${list.map(v => {
+        const url = safeUrl(v.url);
+        const title = esc(v.title || '未命名作品');
+        return `<li class="works-row"><div class="works-item"><h3>${url ? `<a href="${url}" target="_blank" rel="noopener">${title}</a>` : title}</h3><span>${v.publishedAt ? '发布于 ' + when(v.publishedAt) : '发布日期未知'}</span></div>
+        <dl class="works-metrics">${[['播放', v.views], ['点赞', v.likes], ['评论', v.comments], ['收藏', v.favorites], ['转发', v.shares]].map(([label, value]) => `<div><dt>${label}</dt><dd>${fmt(value)}</dd></div>`).join('')}</dl></li>`;
+      }).join('')}</ul>` : '<p class="works-empty">这个账号暂无作品。可点击「采集账号作品」更新。</p>'}
+    </section>`;
+  }).join('')}</div></div>`;
 }
 
 function vArchive() {
