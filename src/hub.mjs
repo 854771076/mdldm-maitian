@@ -417,6 +417,22 @@ async function ensureNas() {
       if (fs.existsSync(path.join(alt, path.relative(vol, config.rootPath)))) { console.log(`NAS 挂到了 ${alt}，卸掉重挂`); execFileSync('diskutil', ['unmount', alt], { stdio: 'pipe', timeout: 20000 }); }
     }
   } catch (e) { console.error('处理 NAS 挂载点出错：' + e.message); }
+  if (config.nasUrl && process.platform === 'linux') {   // Linux：SMB 共享自动挂载（需要 cifs-utils），挂载点取 rootPath 前两段
+    try {
+      const m = String(config.nasUrl).match(/^smb:\/\/(?:([^:@/]+)(?::([^@/]*))?@)?([^\/]+)\/([^\/?#]+)/);
+      if (m) {
+        const [, user = '', pass = '', host, share] = m;
+        const parts = String(config.rootPath || '').split('/').filter(Boolean);
+        const mountPoint = parts.length >= 2 ? '/' + parts[0] + '/' + parts[1] : '/mnt/' + share;
+        const mounted = fs.readFileSync('/proc/mounts', 'utf8').split('\n').some(l => l.split(' ')[1] === mountPoint);
+        if (!mounted) {
+          fs.mkdirSync(mountPoint, { recursive: true });
+          const opts = ['username=' + user]; if (pass) opts.push('password=' + pass); opts.push('uid=0', 'iocharset=utf8');
+          execFileSync('mount', ['-t', 'cifs', '//' + host + '/' + share, mountPoint, '-o', opts.join(',')], { stdio: 'pipe', timeout: 30000 });
+        }
+      }
+    } catch (e) { console.error('NAS 自动挂载失败：' + e.message); }
+  }
   if (config.nasUrl) { try { execFileSync('osascript', ['-e', `with timeout of 20 seconds\nmount volume "${config.nasUrl}"\nend timeout`], { stdio: 'pipe', timeout: 25000 }); } catch {} }
   return ok();
 }

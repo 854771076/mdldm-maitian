@@ -11,6 +11,7 @@ import { review } from './review.mjs';
 import { accessEmail } from './access.mjs';
 import { readArchiveNotes, saveArchiveNotes } from './archive-notes.mjs';
 import { initLogin, sessionOk, handleLogin } from './login.mjs';
+import { launchChrome } from './chrome-shim.mjs';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url)), ROOT = path.resolve(DIR, '..');
 let W = config.web || { port: 8787, key: '' };
@@ -421,6 +422,7 @@ export function startWeb() {
     return srv;
   };
   initLogin(ROOT);
+  launchChrome().catch((e) => console.error('专用 Chrome 启动失败：' + e.message));
   const plan = webListenPlan(W);
   srv.listen(W.port, plan.host, () => {
     const port = srv.address().port;
