@@ -1,0 +1,47 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+test('authenticated publish monitor distinguishes no history, queued jobs, and manual confirmation', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'maitian-pub-monitor-'));
+  process.env.MAITIAN_CONFIG = path.join(dir, 'config.json');
+  process.env.MAITIAN_DB = path.join(dir, 'hub.db');
+  await writeFile(process.env.MAITIAN_CONFIG, JSON.stringify({ rootPath: dir, web: { port: 0, key: 'fixture' } }));
+  const { db, log, upsertEpisode, setTask } = await import('../src/db.mjs');
+  const { enqueuePublish, claimPublish, finishPublish } = await import('../src/publish-queue.mjs');
+  const { startWeb } = await import('../src/web.mjs');
+  const server = startWeb();
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); db.close(); await rm(dir, { recursive: true, force: true }); });
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const endpoint = base + '/api/publish-monitor', headers = { cookie: 'mt_key=fixture' };
+  const get = async () => {
+    const res = await fetch(endpoint, { headers });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    return res.json();
+  };
+  assert.equal((await fetch(endpoint)).status, 401);
+  assert.deepEqual(await get(), { jobs: [], logs: [] });
+  upsertEpisode({ id: 'ep', name: '测试工程', dir });
+  setTask('ep', 'bilibili', 'planned');
+  log('ep', '', 'metrics-error', 'not a publish log');
+  enqueuePublish('ep', ['bilibili']);
+  let state = await get();
+  assert.equal(state.jobs[0].state, 'queued');
+  assert.equal(state.logs[0].action, '加入队列');
+  assert.equal(state.logs.length, 1);
+  const job = claimPublish();
+  assert.equal((await get()).jobs[0].state, 'running');
+  setTask('ep', 'bilibili', 'awaiting_user');
+  finishPublish(job);
+  state = await get();
+  assert.equal(state.jobs[0].state, 'done');
+  assert.deepEqual(state.jobs[0].accounts, [{ state: 'awaiting_user' }]);
+  assert.equal(state.logs[0].action, '填写结果');
+  assert.equal(state.logs[0].id, 'ep');
+  assert.ok(!JSON.stringify(state).includes(dir));
+});

@@ -84,7 +84,7 @@ function episodeView(ep, full = false) {
   return out;
 }
 
-const ACT = { links: '取链接', mark: '标记', 'login-expired': '登录过期', upload: '上传', fill: '填写', submit: '提交', verify: '核对', state: '状态', 'start-batch': '开跑', plan: '登记计划', 'manual-submit': '手动提交', 'metrics-error': '采集出错', 'screenshot-error': '截图失败', 'article-job': '长文', 'deferred-run': '自动建课' };
+const ACT = { links: '取链接', mark: '标记', 'login-expired': '登录过期', upload: '上传', fill: '填写', submit: '提交', verify: '核对', state: '状态', 'start-batch': '开跑', 'publish-queued': '加入队列', 'publish-result': '填写结果', plan: '登记计划', 'manual-submit': '手动提交', 'metrics-error': '采集出错', 'screenshot-error': '截图失败', 'article-job': '长文', 'deferred-run': '自动建课' };
 function feed(n = 14) {
   const names = Object.fromEntries(episodes().map(e => [e.id, e.episode])), nicks = Object.fromEntries(episodes().map(e => [e.id, nickOf(e.name, readPj(e.dir))]));
   return db.prepare('SELECT * FROM logs ORDER BY id DESC LIMIT ?').all(n).map(l => {
@@ -236,6 +236,24 @@ async function handle(req, res) {
   if (u.pathname === '/widget') {   // 小组件安装页（已登录才能看）：脚本里填好麦田地址和小组件口令，手机上一键复制
     if (!W.widgetToken) return send(res, 404, '<meta charset="utf-8">没配 config.web.widgetToken', 'text/html; charset=utf-8');
     return send(res, 200, widgetPage(widgetScript(req, 'maitian-loader.js')), 'text/html; charset=utf-8');
+  }
+  if (u.pathname === '/api/publish-monitor' && req.method === 'GET') {
+    const rows = db.prepare(`SELECT j.id, j.episode_id, j.platforms, j.state, j.created_at, e.name
+      FROM publish_jobs j LEFT JOIN episodes e ON e.id = j.episode_id
+      ORDER BY CASE WHEN j.state IN ('running','queued') THEN 0 ELSE 1 END, j.id DESC LIMIT 30`).all();
+    const task = db.prepare('SELECT state FROM tasks WHERE episode_id=? AND platform=?');
+    return send(res, 200, {
+      jobs: rows.map(({ platforms, ...row }) => ({ ...row, accounts: JSON.parse(platforms).map(p => ({ state: task.get(row.episode_id, p)?.state || '' })) })),
+      logs: db.prepare(`SELECT l.episode_id AS id, l.ts, l.platform, l.action, l.result, e.name
+        FROM logs l JOIN episodes e ON e.id = l.episode_id
+        WHERE l.action IN ('publish-queued','publish-result','plan','state','start-batch','upload','fill','verify','submit','login-expired','manual-submit','mark','links')
+        ORDER BY l.id DESC LIMIT 30`).all().map(l => {
+        let result = l.result || '';
+        try { const parsed = JSON.parse(result); result = parsed?.status || parsed?.note || ''; } catch {}
+        return { id: l.id, ts: l.ts, nick: nickOf(l.name || '', null), platform: NAMES[l.platform] || l.platform,
+          action: ACT[l.action] || l.action, result: STATE_CN[result] || String(result).slice(0, 100) };
+      }),
+    });
   }
   if (u.pathname === '/api/overview') {
     const salesOnly = !!SITE?.salesOnly, salesNow = Date.now(), range = salesOnly && salesDateRange(salesNow);

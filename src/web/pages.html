@@ -250,12 +250,47 @@ document.addEventListener('click', e => {
   paintPubScope();
 });
 document.addEventListener('change', e => { if (e.target.matches('[data-pub-on]')) paintPubScope(); });
+const pubJobStates = { queued: ['queued', '排队中'], running: ['running', '填写中'], done: ['filled', '填写结束'], failed: ['failed', '填写异常'], unknown: ['unknown', '待核实'] };
+const pubMonitorBusy = new WeakSet(), pubMonitorData = new WeakMap();
+async function refreshPubMonitor() {
+  const view = $('#pub-monitor');
+  if (!view || location.hash !== '#/publish' || pubMonitorBusy.has(view)) return;
+  pubMonitorBusy.add(view);
+  try {
+    const data = await api('/api/publish-monitor');
+    if (!view.isConnected) return;
+    $('#pub-monitor-status').textContent = '';
+    const signature = JSON.stringify(data);
+    if (pubMonitorData.get(view) === signature) return;
+    const { jobs, logs } = data;
+    const episodeLink = (id, title) => `<a href="#/ep/${esc(encodeURIComponent(id))}">${esc(title)}</a>`;
+    $('#pub-jobs').innerHTML = jobs.length ? jobs.map(j => {
+      const [style, label] = pubJobStates[j.state] || ['', '状态未知'];
+      const manual = j.accounts.filter(a => a.state === 'awaiting_user').length;
+      return `<li><div>${episodeLink(j.episode_id, j.name || '查看任务')} ${chip({ state: style, stateCn: label })}</div>
+        <small>#${j.id} · ${fmt(j.accounts.length)} 个账号${manual ? ` · ${manual} 个待手动发布` : ''} · ${esc(new Date(j.created_at).toLocaleString('zh-CN'))}</small></li>`;
+    }).join('') : '<li>暂无队列任务。点击「开始填写」后，素材上传和工程校验通过才会入队。</li>';
+    $('#pub-logs').innerHTML = logs.length ? logs.map(l => `<li><div>${episodeLink(l.id, l.nick || '查看详情')} · ${esc(l.action)}${l.platform ? ` · ${esc(l.platform)}` : ''}</div>
+      <small>${esc(new Date(l.ts).toLocaleString('zh-CN'))}${l.result ? ` · ${esc(l.result)}` : ''}</small></li>`).join('') : '<li>暂无发布日志。上传未完成或工程校验未通过时，请查看提交区的错误提示。</li>';
+    pubMonitorData.set(view, signature);
+  } catch (e) {
+    if (view.isConnected) $('#pub-monitor-status').textContent = '刷新失败：' + e.message;
+  } finally { pubMonitorBusy.delete(view); }
+}
 async function vPublish() {
   if (!pubSpec) pubSpec = await api('/api/publish-spec');
   const { platforms, series } = pubSpec;
   const canChoose = platforms.some(p => !p.reason);
   const groups = [...new Set(platforms.map(p => p.platform))];
   return `<div class="delivery"><header><h1 class="h1">一键发布</h1><p class="lead">上传一次成片，为每个账号单独填写文案。B站等国内平台需在创作者后台核对后发布。</p></header>
+  <section id="pub-monitor" aria-labelledby="pub-monitor-title">
+    <div class="sec delivery-step"><h2 id="pub-monitor-title">发布进度</h2><button id="pub-monitor-refresh" type="button" class="btn">刷新状态</button></div>
+    <p id="pub-monitor-status" role="status"></p>
+    <div class="delivery-grid pub-monitor-grid">
+      <section class="panel pub-monitor-pane"><h3>任务列表 <small>最近 30 条</small></h3><ul id="pub-jobs"><li>正在读取任务…</li></ul></section>
+      <section class="panel pub-monitor-pane"><h3>发布日志 <small>最近 30 条</small></h3><ul id="pub-logs"><li>正在读取日志…</li></ul></section>
+    </div>
+  </section>
   <section class="panel delivery-files"><h2>1. 准备素材</h2><div class="delivery-grid">
     <label>本期标题<input id="pub-title" maxlength="60" placeholder="用于生成工程名"></label>
     <label>系列<input id="pub-series" list="pub-series-list" placeholder="未分类"><datalist id="pub-series-list">${series.map(s => `<option value="${esc(s)}">`).join('')}</datalist></label>
@@ -346,6 +381,7 @@ async function doPublish(mode) {
     out.textContent = (r.text || '完成') + ' ';
     const tracker = document.createElement('a');
     tracker.href = '#/ep/' + encodeURIComponent(r.id); tracker.textContent = '查看账号状态 →'; out.append(tracker);
+    void refreshPubMonitor();
     toast(r.job ? `已排队 · #${r.job.id}` : '已登记计划');
     $('#pub-title').value = '';
     $('#pub-video').value = '';
@@ -729,6 +765,10 @@ async function render(forceSettingsRender = false) {
   const accountSettingsOpen = key === 'system' && $('#account-settings')?.open;
   app.innerHTML = topbar(O, key) + body;
   if (key === 'works') paintWorks();
+  if (key === 'publish') {
+    $('#pub-monitor-refresh')?.addEventListener('click', refreshPubMonitor);
+    void refreshPubMonitor();
+  }
   if (accountSettingsOpen && $('#account-settings')) $('#account-settings').open = true;
   after();
   if (fsDraft != null) { const wh = $('#fs-webhook'); if (wh) wh.value = fsDraft; }
@@ -916,7 +956,7 @@ document.addEventListener('change', async (e) => {
 });
 addEventListener('hashchange', () => { pubSpec = null; load().then(() => { if (filling()) poll(); }); scrollTo(0, 0); });
 addEventListener('resize', () => after());
-load(); setInterval(() => { if (!timer && location.hash !== '#/publish' && !document.hidden && !document.querySelector('details[open]')) load(); }, 60000);
+load(); setInterval(() => { if (!document.hidden) void refreshPubMonitor(); }, 5000); setInterval(() => { if (!timer && location.hash !== '#/publish' && !document.hidden && !document.querySelector('details[open]')) load(); }, 60000);
 </script>
 </body>
 </html>
