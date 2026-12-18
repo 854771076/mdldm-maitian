@@ -12,6 +12,7 @@ import { accessEmail } from './access.mjs';
 import { readArchiveNotes, saveArchiveNotes } from './archive-notes.mjs';
 import { initLogin, sessionOk, handleLogin } from './login.mjs';
 import { launchChrome } from './chrome-shim.mjs';
+import { handlePublishRoutes } from './publish-web.mjs';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url)), ROOT = path.resolve(DIR, '..');
 let W = config.web || { port: 8787, key: '' };
@@ -197,6 +198,7 @@ async function handle(req, res) {
     if (LOGIN) return u.pathname.startsWith('/api/') ? send(res, 401, { error: '需要登录' }) : send(res, 302, '', 'text/plain', { location: '/login' });
     return send(res, 401, '<meta charset="utf-8"><body style="font:16px system-ui;padding:40px">需要访问口令。请用带 <code>?key=…</code> 的地址打开一次。</body>', 'text/html; charset=utf-8');
   }
+  if (await handlePublishRoutes(req, res, u, send)) return;
   const scheduleRoute = u.pathname === '/api/schedules';
   const integrationsView = u.pathname === '/api/integrations' && req.method === 'GET';
   let settingsAccess = true;
