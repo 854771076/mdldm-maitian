@@ -213,16 +213,27 @@ function vCalendar() {
 let pubSpec = null;
 const PUB_LAB = { title: '标题', desc: '简介', body: '正文', text: '正文', caption: '文案', shortTitle: '短标题' };
 const PUB_LONG = new Set(['desc', 'body', 'text', 'caption']);
+const pubChoices = () => [...document.querySelectorAll('[data-pub-on]:not(:disabled)')];
 function paintPubScope() {
-  const picks = [...document.querySelectorAll('[data-pub-on]')].filter(cb => cb.checked);
-  for (const cb of document.querySelectorAll('[data-pub-on]')) cb.closest('.pub-account').classList.toggle('picked', cb.checked);
+  const choices = pubChoices();
+  const picks = choices.filter(cb => cb.checked);
+  for (const cb of choices) cb.closest('.pub-account').classList.toggle('picked', cb.checked);
+  const all = $('#pub-all');
+  if (all) {
+    all.checked = choices.length > 0 && picks.length === choices.length;
+    all.indeterminate = picks.length > 0 && !all.checked;
+  }
   const count = $('#pub-count');
   if (count) count.textContent = picks.length ? `已选 ${picks.length} 个发布账号` : '请选择发布账号';
 }
-document.addEventListener('change', e => { if (e.target.matches('[data-pub-on]')) paintPubScope(); });
+document.addEventListener('change', e => {
+  if (e.target.id === 'pub-all') for (const cb of pubChoices()) cb.checked = e.target.checked;
+  if (e.target.matches('#pub-all, [data-pub-on]')) paintPubScope();
+});
 async function vPublish() {
   if (!pubSpec) pubSpec = await api('/api/publish-spec');
   const { platforms, series } = pubSpec;
+  const canChoose = platforms.some(p => !p.reason);
   const groups = [...new Set(platforms.map(p => p.platform))];
   return `<div class="delivery"><header class="delivery-head"><h1>一键发布</h1><p>上传一次成片，为每个账号单独填写文案。B站等国内平台需在创作者后台核对后发布。</p></header>
   <section class="panel delivery-files"><h2>1. 准备素材</h2><div class="delivery-grid">
@@ -232,7 +243,8 @@ async function vPublish() {
     <label>封面（可多选，文件名可带比例）<input id="pub-covers" type="file" accept="image/*" multiple></label>
     <label>平台定时时间（可选，2 小时后至 14 天内）<input id="pub-sched" type="datetime-local"></label>
   </div></section>
-  <h2 class="delivery-step">2. 选择账号、填写文案</h2>
+  <div class="delivery-step"><h2>2. 选择账号、填写文案</h2>
+    ${canChoose ? '<label class="pub-pick pub-select-all"><input id="pub-all" type="checkbox">全选</label>' : ''}</div>
   ${groups.map(id => {
     const list = platforms.filter(p => p.platform === id);
     return `<section class="panel delivery-platform"><h3>${logo(id)}${esc(list[0].platformName)} <span>${list.length} 个账号</span></h3>
@@ -245,9 +257,9 @@ async function vPublish() {
         ${p.tags ? `<label>标签（空格或逗号分隔）<input data-pub-f="${p.id}.tags"></label>` : ''}
         ${p.topics ? `<label>话题（空格分隔）<input data-pub-f="${p.id}.topics"></label>` : ''}
       </div>`}</div>`).join('')}</section>`;
-  }).join('') || '<div class="panel empty">没有可用平台，请检查发布助手和系统设置。</div>'}
+  }).join('') || '<div class="panel empty pub-empty"><span>暂无发布账号。<a href="#/system">前往系统设置</a></span></div>'}
   <pre id="pub-out" class="panel" role="status" hidden></pre>
-  <div class="delivery-bar"><span id="pub-count" aria-live="polite">请选择发布账号</span><div class="btns"><button type="button" class="btn" data-pub="plan">只登记计划</button><button type="button" class="btn pri" data-pub="run">开始填写</button></div></div></div>`;
+  ${canChoose ? `<div class="delivery-bar"><span id="pub-count" aria-live="polite">请选择发布账号</span><div class="btns"><button type="button" class="btn" data-pub="plan">只登记计划</button><button type="button" class="btn pri" data-pub="run">开始填写</button></div></div>` : ''}</div>`;
 }
 async function doPublish(mode) {
   const out = $('#pub-out');
@@ -262,7 +274,7 @@ async function doPublish(mode) {
   try {
     const platforms = {};
     for (const p of (pubSpec?.platforms || [])) {
-      const on = document.querySelector(`[data-pub-on="${p.id}"]`)?.checked;
+      const on = document.querySelector(`[data-pub-on="${p.id}"]:not(:disabled)`)?.checked;
       if (!on) continue;
       const o = p.uid ? { accountUid: p.uid } : {};
       let any = false;

@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
 import { config } from './feishu.mjs';
 import { pluginInfo } from './plugin.mjs';
-import { db } from './db.mjs';
+import { db, getMeta } from './db.mjs';
 import { currentAccountTargets } from './account-collect.mjs';
 import { uidValid } from './publish-accounts.mjs';
 import { validateProject } from './validate.mjs';
@@ -42,13 +42,16 @@ async function platformSpecs() {
   return ids.flatMap(id => {
     const s = PLATFORMS[id];
     const spec = { id, platform: id, platformName: s.name, name: '默认账号', fields: Object.entries(s.fields).map(([k, v]) => [k, v[0], v[1]]), tags: !!s.tags, topics: !!s.topics };
-    if (id !== 'bilibili') return [spec];
+    // A publish batch defines platform support, not an existing account.
+    const loggedIn = getMeta(`login:${id}`) === 'ok';
+    if (id !== 'bilibili') return loggedIn ? [spec] : [];
     const uids = accounts.map(t => t.uid || identity.get(t.id)?.uid || '');
-    return accounts.map((t, index) => {
+    return accounts.flatMap((t, index) => {
       const uid = uids[index];
+      if (t.accountId === 'default' && !uid && !loggedIn) return [];
       const needsDirect = !direct && (t.accountId !== 'default' || accounts.length > 1);
       const reason = needsDirect ? '多账号发布需要直连模式' : direct && uid && uids.filter(u => u === uid).length > 1 ? '多个账号绑定了同一个 UID，请在系统页检查' : direct && !uidValid(uid) ? '请先在系统页打开该账号登录，再去作品页采集以绑定 UID' : '';
-      return { ...spec, id: t.id, name: t.name.split(' · ').slice(1).join(' · ') || '默认账号', uid: direct ? uid : '', reason };
+      return [{ ...spec, id: t.id, name: t.name.split(' · ').slice(1).join(' · ') || '默认账号', uid: direct ? uid : '', reason }];
     });
   });
 }
