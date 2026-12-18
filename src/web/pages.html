@@ -53,7 +53,7 @@ const gainN = (p, n) => { const t = dayStr(new Date()), b = dayStr(new Date(Date
 const latest = (p) => { const d = Object.keys(F[p] || {}).sort(); return d.length ? { day: d[d.length - 1], total: F[p][d[d.length - 1]], n: d.length } : null; };
 const M = (e, p) => ((e.tasks.find(t => t.platform === p) || {}).m) || null;
 const busy = () => O.actions.some(a => !a.done);
-const abtn = (a, text, cls = '', cf = '', label = '') => `<button type="button"${label ? ` aria-label="${esc(label)}"` : ''} class="btn ${cls}" ${busy() && !['mark', 'login', 'toggle-platform'].includes(a.type) ? 'disabled' : ''} data-act='${esc(JSON.stringify(a))}' data-confirm="${esc(cf)}">${text}</button>`;
+const abtn = (a, text, cls = '', cf = '', label = '') => `<button type="button"${label ? ` aria-label="${esc(label)}"` : ''} class="btn ${cls}" ${busy() && !['mark', 'login', 'toggle-platform', 'fill'].includes(a.type) ? 'disabled' : ''} data-act='${esc(JSON.stringify(a))}' data-confirm="${esc(cf)}">${text}</button>`;
 const tile = (lab, val, sub = '') => `<div class="panel tile"><div class="lab">${lab}</div><div class="val">${val}</div><div class="dl">${sub}</div></div>`;
 const sec = (t, note = '') => `<div class="sec"><h2>${t}</h2><span class="note">${note}</span></div>`;
 const epc = (x) => `<span class="epc">${x.covers.length ? `<img src="/cover?id=${encodeURIComponent(x.id)}&k=${x.covers.includes('4x3') ? '4x3' : x.covers[0]}&v=${x.coverVer || ''}" alt="">` : '<i></i>'}<span><b>${esc(x.nick)}</b><small>第 ${esc(x.episode)} 期 · ${when(x.schedule || x.createdAt).split(' ')[0]}</small></span></span>`;
@@ -185,7 +185,19 @@ function vCalendar() {
   const days = Array.from({ length: 28 }, (_, i) => new Date(mon0.getTime() + i * DAY)), key = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   // 还在等你点发布的平台（比如公众号单独发的那一家）不跟着整期走，单独落在今天，所以期卡片只统计其余平台
   const PEND = ['awaiting_user', 'filled'];
-  const st = (e) => { const live = e.tasks.filter(t => !PEND.includes(t.state)), s = live.map(t => t.state), todoN = e.tasks.length - live.length; if (!live.length) return ['todo', '等你点发布']; return s.some(x => ['failed', 'not_logged_in'].includes(x)) ? ['bad', '异常'] : s.every(x => x === 'published' || x === 'skipped') ? (todoN ? ['ok', `已发 ${s.filter(x => x === 'published').length}/${e.tasks.length} 家`] : ['ok', '已发布']) : s.some(x => x === 'published') ? ['ok', '已发 · 部分待发'] : s.some(x => x === 'planned') ? ['plan', '计划中'] : ['sch', '已定时']; };
+  const st = (e) => {
+    const states = e.tasks.map(t => t.state).filter(x => x !== 'skipped');
+    const see = (...names) => states.some(x => names.includes(x));
+    if (!states.length) return ['plan', '无发布任务'];
+    if (see('unknown')) return ['bad', '待核实'];
+    if (see('failed', 'not_logged_in', 'stopped')) return ['bad', '异常'];
+    if (see('running')) return ['todo', '进行中'];
+    if (see('queued')) return ['plan', '已排队'];
+    if (see(...PEND)) return ['todo', '待人工确认'];
+    if (see('planned', 'pending')) return ['plan', see('published') ? '已发 · 部分待发' : '计划中'];
+    if (see('scheduled')) return ['sch', see('published') ? '已发 · 部分定时' : '已定时'];
+    return states.every(x => x === 'published') ? ['ok', '已发布'] : ['plan', '待处理'];
+  };
   const today = key(now);
   const by = {}; for (const e of O.episodes) { const d = new Date(e.publishAt || e.schedule || e.createdAt); (by[key(d)] ||= []).push(e); }
   // 平台级落格：等发布的放今天；已发布但不在期锚点那天的平台（比如公众号隔天单独发），按它自己的发布时间单独落一天
@@ -272,6 +284,7 @@ async function vPublish() {
   <pre id="pub-out" class="panel" role="status" hidden></pre>
   ${canChoose ? `<div class="delivery-bar"><span id="pub-count" aria-live="polite">请选择发布账号</span><div class="btns"><button type="button" class="btn" data-pub="plan">只登记计划</button><button type="button" class="btn pri" data-pub="run">开始填写</button></div></div>` : ''}</div>`;
 }
+const pubUploads = new WeakMap();
 async function doPublish(mode) {
   const out = $('#pub-out');
   if (!out) return;
@@ -303,19 +316,37 @@ async function doPublish(mode) {
     if (!Object.keys(platforms).length) throw new Error('请至少选择一个发布账号');
     if (sched && (Date.parse(sched) <= Date.now() + 7200e3 || Date.parse(sched) > Date.now() + 14 * 86400e3)) throw new Error('定时时间须在 2 小时后、14 天内');
     const up = async (f, what) => {
-      out.textContent = `上传${what} ${f.name} …`;
-      const r = await fetch('/api/publish-upload?name=' + encodeURIComponent(f.name), { method: 'POST', body: f });
-      const j = await r.json().catch(() => null);
-      if (!r.ok || !j) throw new Error((j && j.error) || `上传失败：${f.name}`);
-      return j;
+      if (!f.size || f.size > 4 * 1024 ** 3) throw new Error(`请选择非空文件（上限 4GB）：${f.name}`);
+      if (!pubUploads.has(f)) pubUploads.set(f, { token: Array.from(crypto.getRandomValues(new Uint8Array(8)), x => x.toString(16).padStart(2, '0')).join(''), offset: 0 });
+      const u = pubUploads.get(f), chunk = 8 * 1024 ** 2;
+      while (u.offset < f.size) {
+        const end = Math.min(u.offset + chunk, f.size);
+        const query = new URLSearchParams({ name: f.name, token: u.token, size: f.size, offset: u.offset });
+        out.textContent = `上传${what} ${f.name} · ${Math.floor(100 * u.offset / f.size)}%`;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const r = await fetch('/api/publish-upload?' + query, { method: 'POST', body: f.slice(u.offset, end) });
+            const j = await r.json().catch(() => null);
+            if (!r.ok || j?.received !== end) throw new Error(j?.error || `上传未完成（HTTP ${r.status}）`);
+            u.offset = end;
+            break;
+          } catch (error) {
+            if (attempt >= 2) throw new Error(`${what} ${f.name}：${error.message}。保持文件选中后重试，可继续上传。`);
+            await new Promise(resolve => setTimeout(resolve, 750 * (attempt + 1)));
+          }
+        }
+      }
+      return { token: u.token, name: f.name };
     };
     const vt = await up(video, '成片');
     const covers = [];
     for (const f of $('#pub-covers').files) covers.push(await up(f, '封面'));
-    out.textContent = mode === 'run' ? '创建工程、校验、开跑…' : '创建工程、登记计划…';
+    out.textContent = mode === 'run' ? '校验工程并加入队列…' : '创建工程、登记计划…';
     const r = await postJson('/api/publish-create', { series: $('#pub-series').value.trim(), title, schedule: sched ? new Date(sched).toISOString() : '', run: mode === 'run', video: { token: vt.token, name: vt.name }, covers, platforms });
-    out.textContent = r.text || '完成';
-    toast(mode === 'run' ? '已启动填写任务' : '已登记计划');
+    out.textContent = (r.text || '完成') + ' ';
+    const tracker = document.createElement('a');
+    tracker.href = '#/ep/' + encodeURIComponent(r.id); tracker.textContent = '查看账号状态 →'; out.append(tracker);
+    toast(r.job ? `已排队 · #${r.job.id}` : '已登记计划');
     $('#pub-title').value = '';
     $('#pub-video').value = '';
     $('#pub-covers').value = '';
@@ -715,7 +746,8 @@ async function refreshAccountTraffic() {
   accountTraffic = latest;
   await render();
 }
-function poll() { clearInterval(timer); timer = setInterval(async () => { await load(); if (!busy()) { clearInterval(timer); timer = null; } }, 4000); }
+const filling = () => O?.episodes.some(e => e.tasks.some(t => ['queued', 'running'].includes(t.state)));
+function poll() { clearInterval(timer); timer = setInterval(async () => { if (location.hash === '#/publish') return; await load(); if (!busy() && !filling()) { clearInterval(timer); timer = null; } }, 4000); }
 document.addEventListener('input', (e) => {
   if (e.target.closest?.('#settings-form')) settingsDirty = true;
   const row = e.target.closest?.('[data-schedule]');
@@ -843,8 +875,8 @@ document.addEventListener('click', async (e) => {
       await load();
       return;
     }
-    await postJson('/api/action', a);
-    toast(a.type === 'doctor' ? (a.platform ? `开始检查${PN[a.platform] || a.platform}…` : '开始全部检查…') : '已开始，跑完会自动刷新');
+    const result = await postJson('/api/action', a);
+    toast(result.job ? `已提交填写 · #${result.job.id}` : a.type === 'doctor' ? (a.platform ? `开始检查${PN[a.platform] || a.platform}…` : '开始全部检查…') : '已开始，跑完会自动刷新');
     await load(); poll();
   } catch (err) { toast(err.message); }
   finally { b.disabled = false; }
@@ -882,9 +914,9 @@ document.addEventListener('change', async (e) => {
   } catch (err) { toast(err.message); e.target.checked = I.site.enabled; }
   finally { e.target.disabled = false; }
 });
-addEventListener('hashchange', () => { pubSpec = null; if (!location.hash || location.hash === '#/traffic') load(); else render(); scrollTo(0, 0); });
+addEventListener('hashchange', () => { pubSpec = null; load().then(() => { if (filling()) poll(); }); scrollTo(0, 0); });
 addEventListener('resize', () => after());
-load(); setInterval(() => { if (!timer && !document.hidden && !document.querySelector('details[open]')) load(); }, 60000);
+load(); setInterval(() => { if (!timer && location.hash !== '#/publish' && !document.hidden && !document.querySelector('details[open]')) load(); }, 60000);
 </script>
 </body>
 </html>

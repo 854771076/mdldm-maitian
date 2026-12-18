@@ -13,6 +13,7 @@ import { readArchiveNotes, saveArchiveNotes } from './archive-notes.mjs';
 import { initLogin, sessionOk, handleLogin } from './login.mjs';
 import { launchChrome } from './chrome-shim.mjs';
 import { taskName } from './publish-accounts.mjs';
+import { enqueuePublish, hasPublishJobs, transaction, timedDue } from './publish-queue.mjs';
 import { handlePublishRoutes } from './publish-web.mjs';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url)), ROOT = path.resolve(DIR, '..');
@@ -383,15 +384,15 @@ async function handle(req, res) {
     let body = ''; req.on('data', d => body += d); req.on('end', () => {
       let a; try { a = JSON.parse(body); } catch { return send(res, 400, { error: '请求格式不对' }); }
       if (!a || typeof a !== 'object') return send(res, 400, { error: '请求格式不对' });
-      let fillArgs;
       if (a.type === 'fill') {
         const ep = typeof a.id === 'string' && getEpisode(a.id);
         const task = ep && typeof a.platform === 'string' && getTasks(ep.id).find(t => t.platform === a.platform);
-        if (!task || !['planned', 'not_logged_in', 'failed'].includes(task.state)) return send(res, 400, { error: '该任务当前不能填写' });
-        if (ep.schedule && Date.parse(ep.schedule) <= Date.now() + 2 * 3600e3) return send(res, 400, { error: '原定时时间已太近或已过，请重新创建计划' });
-        fillArgs = ['run', ep.dir, '--only', task.platform];
+        if (!task) return send(res, 404, { error: '该任务不存在' });
+        if (!timedDue(ep.schedule)) return send(res, 400, { error: '原定时时间已太近或已过，请重新创建计划' });
+        try { return send(res, 200, { ok: true, job: transaction(() => enqueuePublish(ep.id, [task.platform])) }); }
+        catch (e) { return send(res, e.status || 500, { error: e.message }); }
       }
-      const map = { fill: fillArgs, sync: ['sync', a.id], metrics: a.id ? ['metrics', a.id] : ['metrics'],
+      const map = { sync: ['sync', a.id], metrics: a.id ? ['metrics', a.id] : ['metrics'],
         doctor: ['doctor', ...(a.platform && PLATFORMS.includes(a.platform) ? ['--only', a.platform, '--quiet'] : ['--notify'])],
         board: ['board'], followers: ['followers'],
         login: ['login', ...(a.platform && PLATFORMS.includes(a.platform) ? ['--only', a.platform] : [])],
@@ -405,6 +406,7 @@ async function handle(req, res) {
       actions.push(rec);
       const ch = spawn(process.execPath, [path.join(DIR, 'hub.mjs'), ...argv], { cwd: ROOT, env: { ...process.env, HUB_NO_WEB: '1' } });
       const on = (d) => { rec.tail = (rec.tail + d).slice(-600); }; ch.stdout.on('data', on); ch.stderr.on('data', on);
+      ch.on('error', e => { rec.done = true; rec.ok = false; rec.tail = e.message; });
       ch.on('close', (code) => { rec.done = true; rec.ok = code === 0; rec.endedAt = new Date().toISOString(); });
       send(res, 200, { ok: true });
     });
@@ -433,6 +435,20 @@ export function startWeb() {
     for (const s of others) s.close(() => { if (--pending === 0) finish(); });
     return srv;
   };
+  let worker;
+  const timer = setInterval(() => {
+    try {
+      if (worker || !hasPublishJobs()) return;
+      worker = spawn(process.execPath, [path.join(DIR, 'hub.mjs'), 'work-publish'], {
+        cwd: ROOT, env: { ...process.env, HUB_NO_WEB: '1' }, stdio: ['ignore', 'inherit', 'inherit'],
+        timeout: 60 * 60 * 1000, killSignal: 'SIGKILL',
+      });
+      worker.on('error', e => console.error('发布队列进程：' + e.message));
+      worker.on('close', (code, signal) => { worker = null; if (code !== 0) console.error(`发布队列退出：${signal || code}`); });
+    } catch (e) { console.error('发布队列检查失败：' + e.message); }
+  }, 2500);
+  timer.unref();
+  srv.once('close', () => clearInterval(timer));
   initLogin(ROOT);
   launchChrome().catch((e) => console.error('专用 Chrome 启动失败：' + e.message));
   const plan = webListenPlan(W);

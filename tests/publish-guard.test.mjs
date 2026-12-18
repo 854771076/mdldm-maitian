@@ -48,7 +48,8 @@ function fixture(t) {
     export async function checkLogin(ids) { call('checkLogin', ids); return Object.fromEntries(ids.map((id) => [id, { ok: true }])); }
     export async function links() { return {}; }
     export async function openForLogin() {}
-    export async function runBatch(project, batch) {
+    export async function runBatch(project, batch, onState) {
+      if (process.env.TEST_FILLED) for (const id of batch) onState({ id, status: '已填写', tabId: 1 });
       call('runBatch', batch);
       if (process.env.TEST_WAIT) while (!fs.existsSync(process.env.TEST_RELEASE)) await new Promise((r) => setTimeout(r, 15));
       return {};
@@ -120,7 +121,7 @@ test('a failed online duplicate check holds the platform instead of uploading', 
     assert.match(tasks[id].detail, /--force/);
   }
   assert.match(tasks.youtube.detail, /Studio 列表没读到/);
-  assert.equal(tasks.bilibili.state, 'pending');
+  assert.equal(tasks.bilibili.state, 'unknown');
   assert.equal(run.out.includes('secret-key'), false);
 });
 
@@ -161,11 +162,11 @@ test('hub run and hub submit share one cross-process lock and a crash lets the n
   await waitFor(() => batchesOf(f).length === 1);
   const second = await f.start(['run', dir], { TEST_CHECKS: '{}' }).done;
   assert.equal(second.code, 1, second.out);
-  assert.match(second.err, /这一期正在别的进程里发布/);
+  assert.match(second.err, /发布浏览器正在被其他任务使用/);
   assert.equal(batchesOf(f).length, 1);
   const submit = await f.start(['submit', 'ep1', 'threads'], { TEST_CHECKS: '{}' }).done;
   assert.equal(submit.code, 1, submit.out);
-  assert.match(submit.err, /这一期正在别的进程里发布/);
+  assert.match(submit.err, /发布浏览器正在被其他任务使用/);
   assert.equal(f.calls().some((c) => c.name === 'adoptTabs'), false);
   first.child.kill('SIGKILL');
   await first.done;
@@ -213,4 +214,90 @@ test('instagram duplicate check does not treat a scheduled-page error as no dupl
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /THREW scheduled down/);
   assert.equal(result.stdout.includes('profile opened'), false);
+});
+
+test('audit: distinct episodes targeting the same platform must not enter the driver together', async (t) => {
+  const f = fixture(t);
+  const first = f.start(['run', project(f, { bilibili: PLATFORMS.bilibili }, 'ep1')], { TEST_WAIT: '1' });
+  await waitFor(() => batchesOf(f).length === 1);
+  const second = f.start(['run', project(f, { bilibili: PLATFORMS.bilibili }, 'ep2')]);
+  const observed = await Promise.race([second.done.then(() => 'exited'), new Promise(r => setTimeout(() => r('waiting'), 1500))]);
+  const beforeRelease = batchesOf(f).length;
+  fs.writeFileSync(f.release, 'release');
+  await Promise.all([first.done, second.done]);
+  assert.equal(beforeRelease, 1, `second worker ${observed}; both entered runBatch before release`);
+});
+
+test('audit: a worker that returns no platform result must not leave the task pending', async (t) => {
+  const f = fixture(t);
+  const r = await f.start(['run', project(f, { bilibili: PLATFORMS.bilibili })]).done;
+  assert.equal(r.code, 0, r.err);
+  assert.notEqual(f.tasks()[0].state, 'pending');
+});
+
+function enqueue(f, id, platforms) {
+  const seeded = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { enqueuePublish, transaction } from './src/publish-queue.mjs';
+    const add = () => transaction(() => enqueuePublish(${JSON.stringify(id)}, ${JSON.stringify(platforms)}));
+    console.log(JSON.stringify([add(),add()]));
+  `], { cwd: f.dir, env: f.env, encoding: 'utf8' });
+  assert.equal(seeded.status, 0, seeded.stderr);
+  const [a, b] = JSON.parse(seeded.stdout);
+  assert.deepEqual(a, b);
+  return a;
+}
+
+test('queued work survives process exit; interrupted uploads are not replayed and later jobs still run', async t => {
+  const f = fixture(t);
+  const first = project(f, { bilibili: PLATFORMS.bilibili, youtube: PLATFORMS.youtube }, 'ep1');
+  const second = project(f, { bilibili: PLATFORMS.bilibili }, 'ep2');
+  for (const dir of [first, second]) assert.equal((await f.start(['plan', dir]).done).code, 0);
+  assert.deepEqual(batchesOf(f), []);
+  assert.equal(enqueue(f, 'ep1', ['bilibili', 'youtube']).state, 'queued');
+  assert.equal(enqueue(f, 'ep2', ['bilibili']).state, 'queued');
+  const worker = f.start(['work-publish'], { TEST_WAIT: '1' });
+  await waitFor(() => batchesOf(f).length === 1);
+  await f.start(['work-publish']).done;
+  assert.equal(batchesOf(f).length, 1);
+  worker.child.kill('SIGKILL');
+  await worker.done;
+  const next = await f.start(['work-publish'], { TEST_FILLED: '1' }).done;
+  assert.equal(next.code, 0, next.err);
+  assert.deepEqual(batchesOf(f), [['bilibili'], ['bilibili']]);
+  const db = new DatabaseSync(f.env.MAITIAN_DB);
+  try {
+    assert.deepEqual(db.prepare('SELECT state FROM tasks ORDER BY episode_id, platform').all().map(r => r.state), ['unknown','failed','awaiting_user']);
+    assert.deepEqual(db.prepare('SELECT state FROM publish_jobs ORDER BY id').all().map(r => r.state), ['unknown','done']);
+  } finally { db.close(); }
+});
+
+test('chunked upload is resumable and retrying a committed chunk does not duplicate bytes', async t => {
+  const f = fixture(t);
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import http from 'node:http';
+    import fs from 'node:fs';
+    import assert from 'node:assert/strict';
+    import { handlePublishRoutes } from './src/publish-web.mjs';
+    const s = http.createServer((req, res) => handlePublishRoutes(req,res,new URL(req.url,'http://127.0.0.1'),(out,code,body)=>{
+      out.writeHead(code,{'Content-Type':'application/json'}); out.end(JSON.stringify(body));
+    }));
+    await new Promise(resolve => s.listen(0,'127.0.0.1',resolve));
+    try {
+      const chunk = 8 * 1024 ** 2, token = '0123456789abcdef';
+      const url = 'http://127.0.0.1:'+s.address().port+'/api/publish-upload?name=video.mp4&token='+token+'&size='+(chunk+3)+'&offset=';
+      const send = (offset, body) => fetch(url+offset,{method:'POST',body});
+      assert.equal((await send(chunk, 'end')).status, 409);
+      assert.equal((await send(0, 'short')).status, 400);
+      for (let i=0;i<2;i++) {
+        const r = await send(0, Buffer.alloc(chunk, 42));
+        assert.equal(r.status, 200); assert.equal((await r.json()).received, chunk);
+        assert.equal(fs.existsSync('_uploads/'+token+'/video.mp4'), false);
+      }
+      const r = await send(chunk, 'end');
+      assert.equal(r.status, 200); assert.equal((await r.json()).done, true);
+      const data = fs.readFileSync('_uploads/'+token+'/video.mp4');
+      assert.equal(data.length, chunk+3); assert.equal(data[chunk-1], 42); assert.equal(data.subarray(chunk).toString(), 'end');
+    } finally { await new Promise(resolve => s.close(resolve)); }
+  `], { cwd: f.dir, env: f.env, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
 });

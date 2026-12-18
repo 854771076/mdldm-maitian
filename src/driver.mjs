@@ -51,10 +51,10 @@ export async function runBatch(project, batch, onState, onStall) {
   }
   const r = await bridge.panel('startRaw', [project, batch, config.rootPath]);
   if (!r || !r.ok) throw new Error(`插件没能开始：${r ? r.error : '没有响应'}`);
-  for (let miss = 0, warned = false; ;) {
+  for (let miss = 0; ;) {
     await sleep(20000);
     let j; try { j = await bridge.panel('job', [], 30000); miss = 0; } catch { miss++; }
-    if (miss >= 6 && !warned) { warned = true; onStall && onStall(); }
+    if (miss >= 6) { onStall?.(); throw new Error('浏览器连接中断，插件可能仍在后台执行'); }
     if (!j) continue;
     const st = Array.isArray(j.states) ? j.states : Object.values(j.states || {});
     for (const s of st) if (batch.includes(s.id)) onState(s);

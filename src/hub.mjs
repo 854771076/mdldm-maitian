@@ -27,7 +27,8 @@ import { validateProject } from './validate.mjs';
 import { STORE_URL, pluginInfo } from './plugin.mjs';
 import { xExisting, xSubmit, ytRows, ytSubmit, zszCourses, douyinTopics, igExisting, igSubmit, threadsExisting, threadsSubmit } from './checks.mjs';
 import { accountBound, assistantProject, basePlatform, resolvePublishAccount, taskName } from './publish-accounts.mjs';
-import { holdPublishLock } from './publish-lock.mjs';
+import { claimPublish, finishPublish, hasPublishJobs, timedDue } from './publish-queue.mjs';
+import { holdPublishLock, BROWSER_LOCK } from './publish-lock.mjs';
 // 出错时附一次交流群和教程入口；每天最多一次，不刷屏（config.learnLinks = false 关掉）
 function helpTip() {
   if (!learnOn(config)) return '';
@@ -95,16 +96,16 @@ async function runBilibiliAccount(ep, pj, id) {
   const label = taskName(id, pj.platforms[id], NAMES[id]);
   try {
     await withPublishingAccount(pj, id, async project => {
-      setTask(ep.id, id, 'pending', '已核对账号，准备填写');
+      setTask(ep.id, id, getTask(ep.id, id)?.state === 'queued' ? 'queued' : 'pending', '已核对账号，准备填写');
       const result = await runBatch(ep, project, ['bilibili'], id);
       if (result[id]?.state === 'filled') {
         setTask(ep.id, id, 'awaiting_user', pj.schedule ? '请在该账号的 Chrome 核对后点「定时发布」' : '请在该账号的 Chrome 核对后点发布');
       } else if (!result[id] || ['pending', 'running'].includes(result[id].state)) {
-        setTask(ep.id, id, 'failed', '填写未完成，请检查该账号的 Chrome');
+        setTask(ep.id, id, 'unknown', '填写结果未确认，请检查该账号的 Chrome 与平台草稿');
       }
     });
   } catch (e) {
-    setTask(ep.id, id, 'failed', e.message);
+    if (getTask(ep.id, id)?.state !== 'unknown') setTask(ep.id, id, 'failed', e.message);
     await notify(`❌ ${ep.name}\n${label}：${e.message}`);
   }
 }
@@ -113,16 +114,28 @@ async function runBatch(ep, pj, batch, accountId) {
   log(ep.id, batch.join(','), 'start-batch', drv.mode);
   const last = {};
   const onState = (s) => {
-    const state = mapState(s.status), tail = (s.logs || []).filter(l => l.kind === 'err').slice(-1)[0];
-    const detail = state === 'running' ? strip(s.status) : (state === 'filled' ? '' : (tail ? tail.msg : s.status));
+    if (!batch.includes(s.id)) return;
     const id = accountId || s.id;
+    const mapped = mapState(s.status);
+    const state = s.status === '上传超时' || s.status === '已停止' || (mapped === 'failed' && (s.tabId || last[id]?.state === 'running')) ? 'unknown' : mapped, tail = (s.logs || []).filter(l => l.kind === 'err').slice(-1)[0];
+    const detail = state === 'running' ? strip(s.status) : (state === 'filled' ? '' : (tail ? tail.msg : s.status));
     last[id] = { state, tabId: s.tabId, logs: s.logs || [] };
     if (setTask(ep.id, id, state, detail, { tabId: s.tabId })) {
       log(ep.id, id, 'state', `${s.status} ${detail}`);
       if (state === 'failed' || state === 'not_logged_in') notify(`❌ ${ep.name}\n${taskName(id, pj.platforms[s.id], NAMES[s.id])}：${STATE_CN[state]}，${detail}${helpTip()}`);
     }
   };
-  await drv.runBatch(projectOf(ep, pj), batch, onState, () => notify(`⚠️ ${ep.name}\n浏览器 2 分钟没响应，可能有弹窗卡住了，请看一眼`));
+  for (const p of batch) setTask(ep.id, accountId || p, 'running', '正在填写');
+  let reason = '发布助手未返回结果';
+  try { await drv.runBatch(projectOf(ep, pj), batch, onState, () => notify(`⚠️ ${ep.name}\n浏览器未响应，请检查`)); }
+  catch (e) { reason = String(e.message).slice(0, 200); }
+  for (const p of batch) {
+    const id = accountId || p;
+    if (!last[id] || last[id].state === 'running') {
+      setTask(ep.id, id, 'unknown', `${reason}；请先检查平台草稿或发布记录`);
+      last[id] = { state: 'unknown' };
+    }
+  }
   return last;
 }
 
@@ -139,18 +152,18 @@ async function after(ep, pj, id, res) {
       if (got.length !== (p.topics || []).length) { setTask(ep.id, id, 'awaiting_user', `话题只识别了 ${got.length}/${p.topics.length} 个，发之前请补`); return; }
     }
     // 知乎和国内平台一样只填写。没写进 config.manual 也不走自动提交，避免误点发布。
-    if (id === 'zhihu' || config.manual.includes(id)) { setTask(ep.id, id, 'awaiting_user', pj.schedule ? '已设定时，核对后点「定时发布」' : '核对后点发布'); return; }
+    if (id === 'bilibili' || id === 'zhihu' || config.manual?.includes(id)) { setTask(ep.id, id, 'awaiting_user', pj.schedule ? '已设定时，核对后点「定时发布」' : '核对后点发布'); return; }
     if (id === 'zsz') {
       const cs = await zszCourses(p.title);
       if (cs.length === 1) setTask(ep.id, id, cs[0].vis === 'published' ? 'published' : 'scheduled', cs[0].vis === 'published' ? '已上线' : '转码中，完成后自动上线', { url: SITE.courseUrl(cs[0]) });
-      else { setTask(ep.id, id, 'failed', `后台同名课程有 ${cs.length} 节`); await notify(`❌ ${ep.name}\n知识站：同名课程 ${cs.length} 节，请检查`); }
+      else { setTask(ep.id, id, 'unknown', `后台同名课程有 ${cs.length} 节`); await notify(`❌ ${ep.name}\n知识站：同名课程 ${cs.length} 节，请检查`); }
       return;
     }
     const r = id === 'x' ? await xSubmit(res.tabId, p.text, pj.schedule) : id === 'instagram' ? await igSubmit(res.tabId, p.caption, pj.schedule) : id === 'threads' ? await threadsSubmit(res.tabId, p.text, pj.schedule) : await ytSubmit(res.tabId, p.title, pj.schedule);
     log(ep.id, id, 'submit', JSON.stringify(r));
     if (r.ok) setTask(ep.id, id, r.state, r.detail || '', { url: r.url });
     else { setTask(ep.id, id, 'awaiting_user', r.reason); await notify(`⚠️ ${ep.name}\n${NAMES[id]} 没能自动提交：${r.reason}`); }
-  } catch (e) { setTask(ep.id, id, 'awaiting_user', `自动步骤出错：${e.message}`); await notify(`⚠️ ${ep.name}\n${NAMES[id]} 自动步骤出错：${e.message}`); }
+  } catch (e) { setTask(ep.id, id, 'unknown', `自动步骤结果未确认：${e.message}；请先检查平台记录`); await notify(`⚠️ ${ep.name}\n${NAMES[id]} 自动步骤出错：${e.message}`); }
 }
 
 // hub submit <id> <平台>：中控卡住时，把专用 Chrome 里已经填好的发帖页单独提交一次（只限 X / YouTube / Instagram / Threads）
@@ -187,11 +200,12 @@ async function submitOne() {
   if (!SUBMIT_PAGES[id]) throw refuse(`hub submit 只支持 ${Object.keys(SUBMIT_PAGES).join(' / ')}；国内平台由你自己点发布`);
   const pj = loadProject(ep.dir), p = pj.platforms[id];
   if (!p || p.skip) throw refuse(`publish.json 里没有 ${id}，或已设 skip`);
-  const t = getTask(ep.id, id);
-  if (t && ['scheduled', 'published'].includes(t.state)) throw refuse(`${NAMES[id]} 已经是「${STATE_CN[t.state]}」，不再提交`);
-  await drv.ensure();
-  const held = holdPublishLock(ep.id);
+  const held = holdPublishLock(BROWSER_LOCK);
   try {
+  const t = getTask(ep.id, id);
+  if (t && ['scheduled', 'published', 'queued', 'running', 'unknown'].includes(t.state)) throw refuse(`${NAMES[id]} 已经是「${STATE_CN[t.state]}」，不再提交`);
+  await drv.ensure();
+
   if (id === 'instagram') { const r = await lookupExisting(ep, id, () => igExisting(p.caption, pj.schedule), { verb: '没有提交' }); if (!r.ok) throw refuse(`${NAMES[id]} 查重失败，没有提交`); if (r.value) throw refuse('Instagram 上已经有这一期（定时内容或主页），不再提交'); }
   if (id === 'x') { const r = await lookupExisting(ep, id, () => xExisting(p.text), { verb: '没有提交' }); if (!r.ok) throw refuse(`${NAMES[id]} 查重失败，没有提交`); if (r.value) throw refuse('X 上已经有这条，不再提交'); }
   if (id === 'threads') { const r = await lookupExisting(ep, id, () => threadsExisting(p.text), { verb: '没有提交' }); if (!r.ok) throw refuse(`${NAMES[id]} 查重失败，没有提交`); if (r.value) throw refuse('Threads 主页上已经有这条，不再提交'); }
@@ -212,18 +226,45 @@ async function submitOne() {
   } finally { held.release(); }
 }
 
-async function run() {
-  const dir = path.resolve(args[1] || '');
+async function queuedRun() {
+  let held;
+  try { held = holdPublishLock(BROWSER_LOCK); }
+  catch (e) { if (e.code === 'PUBLISH_LOCKED') return; throw e; }
+  try {
+    const job = claimPublish();
+    if (!job) return;
+    try {
+      const ep = getEpisode(job.episode_id);
+      if (!ep || !timedDue(ep.schedule)) throw new Error('原定时时间已太近或已过，未上传，请重新创建计划');
+      const queued = JSON.parse(job.platforms).filter(p => getTask(ep.id, p)?.state === 'queued');
+      if (queued.length) await run(held, ep.dir, queued, ep);
+      finishPublish(job);
+    } catch (e) {
+      const message = String(e.message).replace(/\s+/g, ' ').slice(0, 500);
+      finishPublish(job, message);
+      console.error(`填写任务 #${job.id} 未完成：${message}`);
+    }
+  } finally { held.release(); }
+}
+
+async function cliRun() {
+  const held = holdPublishLock(BROWSER_LOCK);
+  try { return await run(held); } finally { held.release(); }
+}
+
+async function run(held, projectDir, targets, expected) {
+  const dir = path.resolve(projectDir || args[1] || '');
   if (!fs.existsSync(path.join(dir, 'publish.json'))) throw new Error(`${dir} 里没有 publish.json`);
   const selected = opt('--only');
-  const only = selected ? selected.split(',') : null;
+  const only = targets || (selected ? selected.split(',') : null);
   // 只读销售站不是发布目标，不需要调用发布助手校验。
   if (only?.every(id => !canPublish(id))) { console.log('没有要跑的平台。'); return; }
   const v = await validateProject(dir);
   if (!v.ok) throw new Error(`校验没通过：\n${v.text.slice(-800)}`);
   const pj = loadProject(dir), ep = { id: pj.id, episode: pj.episode, name: pj.name, dir, schedule: pj.schedule || null };
+  if (expected && (expected.id !== ep.id || expected.schedule !== ep.schedule || only.some(id => !pj.platforms[id] || pj.platforms[id].skip))) throw new Error('工程已变更，未上传；请重新登记');
   upsertEpisode(ep); saveSnapshot(ep.id, pj, true);
-  const force = args.includes('--force');
+  const force = !targets && args.includes('--force');
   let todo = Object.keys(pj.platforms).filter(id => canPublish(id) && !pj.platforms[id].skip && (!only || only.includes(id)));
   // 停用的平台：直接标跳过，不参与这一轮
   const off = todo.filter(id => DISABLED.has(id));
@@ -239,18 +280,14 @@ async function run() {
   }
 
   // 防重 1：库里已经到位的不再跑
-  const locked = todo.filter(id => LOCKED.includes((getTask(ep.id, id) || {}).state));
-  if (locked.length && !force) { console.log(`已到位、跳过：${locked.map(i => taskName(i, pj.platforms[i], NAMES[i])).join('、')}（确实要重跑加 --force）`); todo = todo.filter(i => !locked.includes(i)); }
+  const locked = todo.filter(id => [...LOCKED, 'running', ...(!targets ? ['queued'] : [])].includes(getTask(ep.id, id)?.state));
+  if (force) locked.splice(0, locked.length, ...locked.filter(id => getTask(ep.id, id)?.state === 'queued'));
+  if (locked.length) { console.log(`已到位、跳过：${locked.map(i => taskName(i, pj.platforms[i], NAMES[i])).join('、')}（确实要重跑加 --force）`); todo = todo.filter(i => !locked.includes(i)); }
   if (!todo.length) { console.log('没有要跑的平台。\n' + table(ep.id)); return; }
 
-  // 防重 2：同一期同一时间只有一个进程能上传（daemon、手工 hub run、网页拉起的 hub run）
-  let lockLost = null;
-  const held = holdPublishLock(ep.id, { onLost(e) { lockLost = e; } });
-  try {
   const accounts = todo.filter(id => accountBound(id, pj.platforms[id]));
   todo = todo.filter(id => !accounts.includes(id));
   for (const id of accounts) {
-    if (lockLost) throw lockLost;
     held.touch();
     if (force || !LOCKED.includes(getTask(ep.id, id)?.state)) await runBilibiliAccount(ep, pj, id);
   }
@@ -278,7 +315,6 @@ async function run() {
   }
   if (!todo.length) { await notify(`📋 ${ep.name}\n本轮没有需要现在上传的平台\n${table(ep.id)}`); return; }
 
-  for (const id of todo) setTask(ep.id, id, 'pending', '');
   // 开跑前先查登录（2026-11-15 视频号到开跑才发现掉线，扫码耽误十几分钟）：掉线的立刻发飞书，其他平台照跑，扫完码本轮末尾自动补跑
   let loggedOut = [];
   try {
@@ -289,29 +325,26 @@ async function run() {
   } catch (e) { console.error('开跑前登录检查出错：' + e.message); }
   await notify(`🚀 开始发布：${ep.name}\n定时：${pj.schedule ? pj.schedule.replace('T', ' ').slice(0, 16) : '立即'}\n本轮：${todo.map(i => NAMES[i]).join('、')}\n顺序：${BATCHES().map(b => b.filter(i => todo.includes(i)).map(i => NAMES[i]).join('+')).filter(Boolean).join(' → ')}`);
 
-  const pending = [];
   for (const b of BATCHES()) {
     const batch = b.filter(i => todo.includes(i));
     if (!batch.length) continue;
-    if (lockLost) throw lockLost;
     held.touch();
     let res;
     try { res = await runBatch(ep, pj, batch); }
     catch (e) { for (const id of batch) setTask(ep.id, id, 'failed', e.message); await notify(`❌ ${ep.name}\n${batch.map(i => NAMES[i]).join('、')} 这一批没跑起来：${e.message}${helpTip()}`); continue; }
-    for (const id of batch) if (res[id]) pending.push(after(ep, pj, id, res[id]).then(async () => {
+    for (const id of batch) if (res[id]) {
+      await after(ep, pj, id, res[id]);
       const t = getTask(ep.id, id);
       if (['awaiting_user', 'scheduled', 'published'].includes(t.state)) await notify(`${t.state === 'awaiting_user' ? '👉' : '✅'} ${ep.name}\n${NAMES[id]}：${STATE_CN[t.state]}${t.detail ? `，${t.detail}` : ''}${t.url ? `\n${t.url}` : ''}`);
-    }));
+    }
   }
-  await Promise.all(pending);
   // 补跑开跑时没登录的平台：每分钟查一次登录，最多 20 分钟
-  let retry = loggedOut.filter(i => getTask(ep.id, i)?.state === 'not_logged_in');
+  let retry = (targets ? [] : loggedOut).filter(i => getTask(ep.id, i)?.state === 'not_logged_in');
   for (let k = 0; retry.length && k < 20; k++) {
     await drv.sleep(60000);
     const lr = await drv.checkLogin(retry).catch(() => ({}));
     const ok = retry.filter(i => lr[i] && lr[i].ok);
     if (!ok.length) continue;
-    if (lockLost) throw lockLost;
     held.touch();
     retry = retry.filter(i => !ok.includes(i));
     let res; try { res = await runBatch(ep, pj, ok); } catch (e) { for (const id of ok) setTask(ep.id, id, 'failed', e.message); continue; }
@@ -323,13 +356,17 @@ async function run() {
   if (retry.length) await notify(`⚠️ ${ep.name}\n${retry.map(i => NAMES[i]).join('、')} 20 分钟内还没登录，没补跑；登录后运行 hub run <目录> --only ${retry.join(',')}`);
   await notify(`📋 ${ep.name} 本轮结束\n${table(ep.id)}`);
   await board({ site: false });
-  } finally { held.release(); }
 }
 
 // 取链接、更新状态；写 NAS 的 发布记录.json，回填发布素材 md 头部的「已发布」行
 async function sync(ep, ids, quiet = false) {
+  const held = holdPublishLock(BROWSER_LOCK);
+  try { return await syncUnlocked(ep, ids, quiet); } finally { held.release(); }
+}
+
+async function syncUnlocked(ep, ids, quiet) {
   const pj = loadProject(ep.dir);
-  ids = (ids || Object.keys(pj.platforms)).filter(i => canPublish(i) && !DISABLED.has(i) && pj.platforms[i] && !pj.platforms[i].skip);
+  ids = (ids || Object.keys(pj.platforms)).filter(i => canPublish(i) && !DISABLED.has(i) && pj.platforms[i] && !pj.platforms[i].skip && getTask(ep.id, i)?.state !== 'queued');
   if (!ids.length) return false;
   const before = table(ep.id), r = {};
   const regular = ids.filter(id => !accountBound(id, pj.platforms[id]));
@@ -557,7 +594,7 @@ async function daemon() {
             if (!SITE || now - Date.parse(ep.created_at) > 14 * 86400e3 || now >= sched + 6 * 60 * MIN) continue;
             const due = sched - ZSZ_LEAD * MIN;
             if (now < due) { next = Math.min(next, due); continue; }
-            if (courseWorker || !every(`zszrun:${ep.id}`, 20 * MIN)) continue;
+            if (courseWorker || hasPublishJobs() || !every(`zszrun:${ep.id}`, 20 * MIN)) continue;
             log(ep.id, 'zsz', 'deferred-run', '定时前自动建课');
             courseWorker = spawn(process.execPath, [process.argv[1], 'run', ep.dir, '--only', 'zsz'], { stdio: 'inherit', timeout: 40 * MIN });
             courseWorker.once('error', e => console.error('知识站建课出错：' + e.message));
@@ -622,8 +659,8 @@ async function daemon() {
       }
       if (unsettled.length && linkCheckDue(sched, Date.parse(ep.created_at), Number(getMeta(`sync:${ep.id}`)), Date.now()) && every(`sync:${ep.id}`, 30 * MIN)) {
         await sync(ep, unsettled.map(t => t.platform), true).catch((e) => console.error('sync 出错：' + e.message));
-        const left = getTasks(ep.id).filter(t => canPublish(t.platform) && t.state === 'scheduled');
-        if (!left.length && !getMeta(`done:${ep.id}`)) { setMeta(`done:${ep.id}`, 1); await notify(`🎉 ${ep.name}\n全部平台已发布\n${table(ep.id)}`); }
+        const all = getTasks(ep.id).filter(t => canPublish(t.platform) && t.state !== 'skipped');
+        if (all.length && all.every(t => t.state === 'published') && !getMeta(`done:${ep.id}`)) { setMeta(`done:${ep.id}`, 1); await notify(`🎉 ${ep.name}\n全部平台已发布\n${table(ep.id)}`); }
       }
     }
     // 新发的一期头三天加密采样（每 6 小时一次），之后回到每天一次
@@ -674,7 +711,8 @@ async function daemon() {
 
 let code = 0;
 try {
-  if (cmd === 'run') await run();
+  if (cmd === 'run') await cliRun();
+  else if (cmd === 'work-publish') await queuedRun();
   else if (cmd === 'submit') await submitOne();
   else if (cmd === 'sync') { const ep = getEpisode(args[1]); if (!ep) throw new Error('没有这一期，先 hub status 看 id'); await sync(ep, opt('--only') ? opt('--only').split(',') : null); }
   else if (cmd === 'doctor') await doctor();
@@ -721,7 +759,7 @@ try {
     const list = args[1] && !args[1].startsWith('--') ? [getEpisode(args[1])].filter(Boolean) : episodes().slice(0, 5);
     if (!list.length) console.log('还没有记录');
     for (const e of list) { console.log(`\n【${e.id}】${e.name}  定时 ${e.schedule || '立即'}\n${table(e.id)}`); if (args.includes('--logs')) console.log(recentLogs(e.id).map(l => `  ${l.ts.slice(11, 19)} ${l.platform} ${l.action} ${l.result}`).join('\n')); }
-  } else if (cmd === 'mark') { setTask(args[1], args[2], args[3], (args[4] && !args[4].startsWith('--') ? args[4] : '人工标记'), { url: opt('--url') || undefined }); log(args[1], args[2], 'mark', args[3]); console.log(table(args[1])); }
+  } else if (cmd === 'mark') { const held = holdPublishLock(BROWSER_LOCK); try { if (getTask(args[1], args[2])?.state === 'queued') throw refuse('任务仍在排队，不能标记'); setTask(args[1], args[2], args[3], (args[4] && !args[4].startsWith('--') ? args[4] : '人工标记'), { url: opt('--url') || undefined }); log(args[1], args[2], 'mark', args[3]); console.log(table(args[1])); } finally { held.release(); } }
   else if (cmd === 'notify-test') await notify('发布中控已接通 ✅');
   else console.log('用法：hub login [--only a,b] | doctor [--only a,b] [--quiet] | run <工程目录> [--only a,b] [--force] | status [id] [--logs] | sync <id> | followers [--skip xhs] | metrics [id] [--skip xhs] | metrics-accounts [--skip a,b] | metrics-login <bilibili[@账号]> | mark <id> <平台> <状态> | submit <id> <instagram|threads|youtube|x> | daemon');
 } catch (e) { console.error('出错：' + e.message); if (!e.quiet) await notify(`❌ 发布中控出错：${e.message.slice(0, 300)}${helpTip()}`); code = 1; }

@@ -1,9 +1,10 @@
-// 同一期发布的跨进程锁。daemon、手工 hub run、网页拉起的 hub run / hub submit 共用。
+// 发布跨进程锁。共享浏览器使用全局键。daemon、手工 hub run、网页拉起的 hub run / hub submit 共用。
 // 进程还活着且租约未过期：别的进程不能开始上传。
 // 进程已经不在（崩溃、被杀死）或租约过了没人续：下一个进程可以接手，避免死锁。
 import { randomUUID } from 'node:crypto';
 import { db, getMeta, setMeta } from './db.mjs';
 
+export const BROWSER_LOCK = '@browser';
 export const PUBLISH_LOCK_TTL_MS = 3 * 60 * 1000;
 export const publishLockKey = (episodeId) => `publishLock:${episodeId}`;
 
@@ -40,8 +41,8 @@ export function acquirePublishLock(episodeId, { ttl = PUBLISH_LOCK_TTL_MS, owner
   if (!episodeId) throw new Error('发布锁缺少期数 id');
   return txn(() => {
     const cur = readLock(episodeId);
-    if (cur && cur.owner !== owner && cur.until > now && pidAlive(cur.pid)) {
-      throw Object.assign(new Error('这一期正在别的进程里发布，这次没有上传'), { code: 'PUBLISH_LOCKED' });
+    if (cur && cur.owner !== owner && (episodeId === BROWSER_LOCK || cur.until > now) && pidAlive(cur.pid)) {
+      throw Object.assign(new Error(episodeId === BROWSER_LOCK ? '发布浏览器正在被其他任务使用，这次没有上传' : '这一期正在别的进程里发布，这次没有上传'), { code: 'PUBLISH_LOCKED', quiet: true });
     }
     const next = { owner, pid, until: now + ttl };
     setMeta(publishLockKey(episodeId), JSON.stringify(next));
@@ -52,7 +53,7 @@ export function acquirePublishLock(episodeId, { ttl = PUBLISH_LOCK_TTL_MS, owner
 export function renewPublishLock(episodeId, owner, { ttl = PUBLISH_LOCK_TTL_MS, now = Date.now() } = {}) {
   return txn(() => {
     const cur = readLock(episodeId);
-    if (!cur || cur.owner !== owner || !(cur.until > now)) throw new Error('发布锁已过期或被接替，已停止继续上传');
+    if (!cur || cur.owner !== owner || (episodeId !== BROWSER_LOCK && !(cur.until > now))) throw new Error('发布锁已过期或被接替，已停止继续上传');
     const next = { ...cur, pid: process.pid, until: now + ttl };
     setMeta(publishLockKey(episodeId), JSON.stringify(next));
     return next;
