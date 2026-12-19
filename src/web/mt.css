@@ -305,16 +305,18 @@ summary .lg{--s:24px}summary b{width:70px;font-weight:600;flex:none}summary span
 .works-account-head h2{margin:0;font-size:15px;font-weight:600}
 .pub-platform-head h3,.works-account-head h2{display:flex;align-items:center;gap:8px;overflow-wrap:anywhere}
 .pub-platform-count{color:var(--t2);font-size:12px;margin-right:auto}
-.delivery-step .btn,.pub-platform-head .btn,.works-heading .btn{min-height:44px}
+.delivery-step .btn,.pub-platform-head .btn,.workspace-heading .btn{min-height:44px}
 .pub-account{padding:4px 16px 4px 13px;border-top:1px solid var(--line);border-left:3px solid transparent}.pub-account.picked{border-left-color:var(--accent)}
 .delivery .pub-pick{flex-direction:row;align-items:center;gap:10px;min-height:44px;cursor:pointer}.pub-pick input{accent-color:var(--accent);width:16px;height:16px;margin:0;flex:none}.pub-pick small{margin-left:10px;color:var(--t2);font-weight:400;font-variant-numeric:tabular-nums}
 .pub-fields{display:none;padding:10px 0 12px 26px}.pub-account.picked .pub-fields{display:grid}.pub-long{grid-column:1/-1}.pub-reason{margin:0 0 10px 26px;font-size:12px;color:var(--t2)}
 .pub-empty a,.pub-reason a,.works-empty a{color:var(--info);text-decoration:underline}
 .delivery-bar{position:sticky;bottom:0;z-index:2;display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px 14px;margin:14px 0 0;border:1px solid var(--line2);border-radius:var(--r);background:var(--card);font-size:13px;font-weight:650}.delivery #pub-out{white-space:pre-wrap;padding:14px;font-size:13px}
-.works-heading{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px 16px;margin-bottom:14px}.works-heading .lead{margin-bottom:0}
+.workspace-heading{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px 16px;margin-bottom:14px}.workspace-heading .lead{margin-bottom:0}
 .works-filter{display:flex;flex-wrap:wrap;align-items:end;gap:10px;margin:0 0 var(--gap);padding:12px 2px;border-block:1px solid var(--line2)}
 .works-filter label{min-width:145px;flex:0 1 225px}.works-filter select{min-height:44px;text-overflow:ellipsis}
-.works-filter #works-count{margin-left:auto;align-self:center;color:var(--t2);font-size:13px;white-space:nowrap}
+.works-filter-meta{margin-left:auto;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 16px}
+.works-filter #works-count{color:var(--t2);font-size:14px}
+.works-filter-meta .btn{min-height:44px}
 .works-grid{display:grid;gap:var(--gap)}
 .works-account{padding:0;--works-pad:18px}
 .works-account-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:4px 12px;padding:14px var(--works-pad)}
@@ -330,14 +332,14 @@ summary .lg{--s:24px}summary b{width:70px;font-weight:600;flex:none}summary span
 .works-metrics dd{margin:0;font-size:14px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.works-metrics div:first-child dd{font-weight:700;color:var(--info)}
 .works-empty{margin:0;color:var(--t2);font-size:14px;padding:14px 18px}.works-account .works-empty{border-top:1px solid var(--line)}
 .delivery [hidden]{display:none}
-@media(max-width:640px){.works-row{grid-template-columns:minmax(0,1fr);gap:10px}.works-metrics{text-align:left}.works-account{--works-pad:14px}.works-filter label{flex:1 1 120px;min-width:0}.works-filter #works-count{flex-basis:100%;text-align:right}}
+@media(max-width:640px){.works-row{grid-template-columns:minmax(0,1fr);gap:10px}.works-metrics{text-align:left}.works-account{--works-pad:14px}.works-filter label{flex:1 1 120px;min-width:0}.works-filter-meta{flex-basis:100%}}
 @media(max-width:560px){.delivery-grid{grid-template-columns:minmax(0,1fr)}.delivery-files{padding:14px}.pub-fields{padding-left:0}.delivery-bar{flex-wrap:wrap}.delivery-bar .btns{margin-left:auto}}
 @media(max-width:480px){.page .top{gap:6px;margin-bottom:16px}.page .nav{display:grid;grid-template-columns:repeat(4,minmax(44px,1fr));flex:1 0 100%}}
 
 /* The monitor updates independently of the publish form. */
 .pub-monitor-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .pub-monitor-pane { padding: 14px 16px; min-width: 0; }
-.pub-monitor-pane h3 { margin: 0 0 8px; font-size: 14px; }
+.pub-monitor-pane h2 { margin: 0 0 8px; font-size: 14px; }
 .pub-monitor-pane small { color: var(--t2); font-weight: 400; }
 .pub-monitor-pane ul { margin: 0; padding: 0; list-style: none; max-height: 16rem; overflow: auto; }
 .pub-monitor-pane li { padding: 7px 0; overflow-wrap: anywhere; }
@@ -345,3 +347,24 @@ summary .lg{--s:24px}summary b{width:70px;font-weight:600;flex:none}summary span
 #pub-monitor-status { margin: 6px 0; }
 #pub-monitor-status:empty { display: none; }
 @media (max-width: 660px) { .delivery-grid.pub-monitor-grid { grid-template-columns: minmax(0, 1fr); } }
+
+/* Shared workspace rhythm; the monitor stays secondary to the publish form. */
+.workspace-heading { margin-bottom: 16px; }
+.publish-page .delivery-files { padding: 16px; }
+.delivery input:not([type=checkbox]), .delivery select { min-height: 44px; font-size: 16px; }
+.delivery textarea { font-size: 16px; }
+.delivery-bar { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+.delivery-bar .btn { min-height: 44px; }
+.pub-monitor { margin: 0 0 16px; border-block: 1px solid var(--line2); }
+.pub-monitor > summary { display: flex; align-items: center; min-height: 48px; gap: 6px 12px; padding: 8px 4px; cursor: pointer; list-style: none; }
+.pub-monitor > summary::-webkit-details-marker { display: none; }
+.pub-monitor > summary strong { font-size: 15px; }
+#pub-monitor-summary { margin-left: auto; text-align: right; color: var(--t2); font-size: 13px; }
+.pub-monitor > summary::after { content: ''; flex: none; width: 7px; height: 7px; margin: 0 5px; border: solid var(--t2); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.pub-monitor[open] > summary::after { transform: rotate(225deg); }
+.pub-monitor-body { padding-bottom: 12px; }
+.pub-monitor-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.pub-monitor-toolbar .btn { margin-left: auto; min-height: 44px; }
+.pub-monitor-pane a { color: var(--info); text-decoration: underline; text-underline-offset: 2px; }
+.pub-monitor-pane ul { max-height: 19rem; }
+@media (max-width: 660px) { .pub-monitor-pane ul { max-height: none; } }
